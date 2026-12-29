@@ -73,17 +73,35 @@ class ComponentReceipt:
     properties: tuple = ()
 
 
+class _FrozenObject(tuple):
+    """Immutable key/value pairs originating from a JSON-like object."""
+
+    __slots__ = ()
+
+
+class _FrozenArray(tuple):
+    """Immutable items originating from a JSON-like array."""
+
+    __slots__ = ()
+
+
 def _frozen_value(key, value):
     if isinstance(value, dict):
-        return tuple((name, _frozen_value(name, item)) for name, item in sorted(value.items()))
+        return _FrozenObject((name, _frozen_value(name, item)) for name, item in sorted(value.items()))
     if isinstance(value, (list, tuple)):
-        return tuple(_frozen_value(key, item) for item in value)
+        return _FrozenArray(_frozen_value(key, item) for item in value)
     if not isinstance(value, (str, int, float, bool, type(None))):
         raise ValueError(f"lineage parameter {key!r} must hold public scalars")
     return value
 
 
 def _thawed(value):
+    if isinstance(value, _FrozenObject):
+        return {name: _thawed(item) for name, item in value}
+    if isinstance(value, _FrozenArray):
+        return [_thawed(item) for item in value]
+    # Legacy events stored plain tuples without their original container type.
+    # Retain their prior interpretation; lost distinctions cannot be recovered.
     if isinstance(value, tuple) and value and all(isinstance(item, tuple) and len(item) == 2
                                                   and isinstance(item[0], str) for item in value):
         return {name: _thawed(item) for name, item in value}
@@ -93,7 +111,7 @@ def _thawed(value):
 
 
 def _frozen_params(params):
-    """dict -> sorted tuple of (key, value) pairs (nested dicts and lists frozen to tuples): the parameters of
+    """dict -> sorted tuple of (key, value) pairs (nested dicts and lists frozen to typed tuples): the parameters of
     the agent's own command, which the agent already knows."""
     return tuple((key, _frozen_value(key, value)) for key, value in sorted((params or {}).items())
                  if isinstance(key, str))
