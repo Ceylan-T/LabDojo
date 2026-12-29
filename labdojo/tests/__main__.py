@@ -15,6 +15,11 @@ UNITTEST_SUMMARY = re.compile(
     r"(?m)^Ran (?P<ran>\d+) tests? in [^\n]+\n\n(?P<outcome>OK|NO TESTS RAN)(?: \((?P<details>[^)\n]+)\))?$"
 )
 SKIPPED_COUNT = re.compile(r"\bskipped=(\d+)\b")
+# These two required modules use assertion-based checks rather than unittest.
+CUSTOM_COMPLETION = {
+    "cli_guard": re.compile(r"(?m)^cli guard checks passed$"),
+    "cli_core_split": re.compile(r"(?m)^OK: ([1-9][0-9]*)/\1 cli core split checks passed$"),
+}
 
 
 def discover_checks(tests_dir=None):
@@ -23,15 +28,18 @@ def discover_checks(tests_dir=None):
     return sorted(path.stem.removeprefix("validate_") for path in directory.glob("validate_*.py"))
 
 
-def classify_result(returncode, stdout):
+def classify_result(returncode, stdout, *, name=None):
     """Classify one check process output as PASS, FAIL, or SKIP.
 
-    Zero tests executed or every test skipped is classified as SKIP so an
-    unexecuted unittest module never passes validation.
+    Zero tests executed or every test skipped is classified as SKIP.
+    Required checks must also emit their known completion summary; a process
+    that only prints progress or startup output cannot pass installation checks.
     """
     if returncode:
         return "FAIL"
     normalized = (stdout or "").replace("\r\n", "\n")
+    if name in CUSTOM_COMPLETION:
+        return "PASS" if CUSTOM_COMPLETION[name].search(normalized) else "FAIL"
     matches = list(UNITTEST_SUMMARY.finditer(normalized))
     if matches:
         summary = matches[-1]
@@ -42,6 +50,8 @@ def classify_result(returncode, stdout):
         skipped_tests = int(skipped_match.group(1)) if skipped_match else 0
         if outcome == "NO TESTS RAN" or ran == 0 or skipped_tests >= ran:
             return "SKIP"
+    elif name in REQUIRED_CHECKS:
+        return "FAIL"
     return "PASS"
 
 
@@ -96,10 +106,9 @@ def main(argv=None):
         checks = {workers.submit(run, name): name for name in names}
         for future in as_completed(checks):
             name, (result, seconds[name]) = checks[future], future.result()
-            status = classify_result(result.returncode, result.stdout)
-            if status == "PASS" and name in REQUIRED_CHECKS and not result.stdout.strip():
-                status = "FAIL"
-                print(f"No validation output from {name}", file=sys.stderr)
+            status = classify_result(result.returncode, result.stdout, name=name)
+            if status == "FAIL" and result.returncode == 0 and name in REQUIRED_CHECKS:
+                print(f"Missing or invalid validation completion for {name}", file=sys.stderr)
             if status == "FAIL":
                 failed.append(name)
             elif status == "SKIP":

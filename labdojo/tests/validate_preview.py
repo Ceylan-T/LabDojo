@@ -428,13 +428,34 @@ class CheckRunnerTests(unittest.TestCase):
                                  ("Ran 2 tests in 0.1s\n\nOK (skipped=1)\n", True),
                                  ("Ran 1 test in 0.1s\n\nOK (skipped=1)\n", False),
                                  ("Ran 0 tests in 0.1s\n\nOK (skipped=1)\n", False),
-                                 ("Ran 0 tests in 0.1s\n\nNO TESTS RAN\n", False), ("", False)):
+                                 ("Ran 0 tests in 0.1s\n\nNO TESTS RAN\n", False),
+                                 ("starting preview checks\n", False), ("", False)):
             result = subprocess.CompletedProcess([], 0, output)
             with (self.subTest(output=output), contextlib.redirect_stdout(io.StringIO()),
                   contextlib.redirect_stderr(io.StringIO()),
                   patch.object(check_runner, "discover_checks", return_value=["preview"]),
                   patch.object(check_runner, "run", return_value=(result, 0))):
                 self.assertEqual(check_runner.main(["preview"]) == 0, accepted)
+
+    def test_custom_checks_require_completion_marker(self):
+        cases = (
+            ("cli_guard", "ok   real CLI scan: no violations\ncli guard checks passed\n", 0, True),
+            ("cli_guard", "cli guard checks passed\r\n", 0, True),
+            ("cli_guard", "ok   real CLI scan: no violations\n", 0, False),
+            ("cli_core_split", "PASS cold_imports\nOK: 6/6 cli core split checks passed\n", 0, True),
+            ("cli_core_split", "PASS cold_imports\n", 0, False),
+            ("cli_core_split", "OK: 0/0 cli core split checks passed\n", 0, False),
+            ("cli_core_split", "OK: 1/2 cli core split checks passed\n", 0, False),
+            ("cli_guard", "cli guard checks passed\n", 1, False),
+            ("local_custom", "custom check passed\n", 0, True),
+        )
+        for name, output, status, accepted in cases:
+            result = subprocess.CompletedProcess([], status, output)
+            with (self.subTest(name=name, output=output), contextlib.redirect_stdout(io.StringIO()),
+                  contextlib.redirect_stderr(io.StringIO()),
+                  patch.object(check_runner, "discover_checks", return_value=[name]),
+                  patch.object(check_runner, "run", return_value=(result, 0))):
+                self.assertEqual(check_runner.main([name]) == 0, accepted)
 
 
 if __name__ == "__main__":
