@@ -421,6 +421,77 @@ class InstalledCommands(unittest.TestCase):
                 self.assertEqual(result, lab.command("batch", "--text", "task\ntime\n", "--dry-run"))
 
 
+class LineageMetadataTests(unittest.TestCase):
+    def test_public_lineage_metadata_preserves_json_shapes(self):
+        from labdojo.simulator.lineage import LineageLog
+
+        cases = (
+            ("empty containers", {"object": {}, "array": []}),
+            ("repeated keys as data", {"pairs": [["x", 1], ["x", 2]]}),
+            ("nested shapes", {"items": [{}, [], {"tag": "x"}, [["tag", "y"]]]}),
+            ("nested mappings", {"settings": {"b": None, "a": [True, False, 0, ""]}}),
+            ("tuple inputs", {"pair": (("x", 1), ("x", 2))}),
+        )
+        for name, params in cases:
+            with self.subTest(name=name):
+                log = LineageLog("demo.0.v1.owner")
+                sample_id = log.new_node(origin="plate", label="demo")
+                log.record("origin", instrument="virtual", time_s=0,
+                           outputs=[(sample_id, "box:a", 0)], params=params)
+                expected = json.loads(json.dumps(params))
+                for view, actual in (("truth", log.truth()["events"][0]["params"]),
+                                     ("notebook", log.notebook()[0]["params"])):
+                    with self.subTest(view=view):
+                        self.assertEqual(actual, expected)
+
+    def test_lineage_metadata_views_are_independent_snapshots(self):
+        from labdojo.simulator.lineage import LineageLog
+
+        log = LineageLog("demo.0.v1.owner")
+        sample_id = log.new_node(origin="plate", label="demo")
+        params = {"settings": {"pairs": [["x", 1], ["x", 2]], "extra": {}}}
+        expected = json.loads(json.dumps(params))
+        log.record("origin", instrument="virtual", time_s=0,
+                   outputs=[(sample_id, "box:a", 0)], params=params)
+        params["settings"]["pairs"][0][1] = 9
+        params["settings"]["extra"]["changed"] = True
+        agent = log.notebook()[0]["params"]
+        self.assertEqual(agent, expected)
+        agent["settings"]["pairs"][0][1] = 8
+        self.assertEqual(log.truth()["events"][0]["params"], expected)
+        self.assertEqual(log.notebook()[0]["params"], expected)
+
+    def test_lineage_metadata_survives_copy_and_pickle(self):
+        import copy
+        import pickle
+        from labdojo.simulator.lineage import LineageLog
+
+        log = LineageLog("demo.0.v1.owner")
+        sample_id = log.new_node(origin="plate", label="demo")
+        params = {"settings": {"pairs": [["x", 1], ["x", 2]], "extra": {}}}
+        event = log.record("origin", instrument="virtual", time_s=0,
+                           outputs=[(sample_id, "box:a", 0)], params=params)
+        # Keep the frozen tuple interface used by LineageEvent.param().
+        self.assertIsInstance(event.param("settings"), tuple)
+        self.assertEqual(dict(event.param("settings"))["pairs"], (("x", 1), ("x", 2)))
+        for restored in (copy.deepcopy(log), pickle.loads(pickle.dumps(log))):
+            self.assertEqual(restored.truth()["events"][0]["params"], params)
+            self.assertEqual(restored.notebook()[0]["params"], params)
+
+    def test_lineage_legacy_plain_tuples_keep_their_prior_interpretation(self):
+        from dataclasses import replace
+        from labdojo.simulator.lineage import LineageLog
+
+        log = LineageLog("demo.0.v1.owner")
+        sample_id = log.new_node(origin="plate", label="demo")
+        event = log.record("origin", instrument="virtual", time_s=0,
+                           outputs=[(sample_id, "box:a", 0)])
+        legacy = replace(event, params=(("object", (("x", 1),)), ("array", (1, 2)), ("empty", ())))
+        expected = {"object": {"x": 1}, "array": [1, 2], "empty": []}
+        self.assertEqual(log.redact(legacy, "evaluator")["params"], expected)
+        self.assertEqual(log.redact(legacy, "agent")[0]["params"], expected)
+
+
 class CheckRunnerTests(unittest.TestCase):
     def test_required_modules(self):
         expected = {
