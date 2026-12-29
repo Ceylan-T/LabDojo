@@ -54,6 +54,18 @@ class WorldTest(unittest.TestCase):
         init(self.small, layout="dual-reader-v1")
         self.task = Task.read(self.small)
 
+    def test_grade_detaches_task_metadata(self):
+        run = Trial(self.task, mode="reference", seed=11)
+        self.addCleanup(run.session.close)
+        reference.play(run)
+        saved = run.record()
+        self.assertTrue(saved["report"]["strict_pass"])
+        run.grade()["task"]["id"] = "edited"
+        self.assertEqual(run.record(), saved)
+        replayed = Trial.replay(run.record())
+        self.addCleanup(replayed.session.close)
+        self.assertEqual(replayed.record(), saved)
+
     def test_builtin_examples_keep_their_entry(self):
         folder = self.root / "custom"
         invoke("init", folder, "--example", "balance")

@@ -282,7 +282,7 @@ class Trial:
             ok, reason = swatches.judge(self.world, self.journal, answer)
         else:
             ok, reason = judge(self.task, self.journal, answer)
-        return dict(task=self.task.info, mode=self.identity["mode"], model=self.identity["model"],
+        return dict(task=dict(self.task.info), mode=self.identity["mode"], model=self.identity["model"],
                     status=self.status, strict_pass=ok, score=float(ok), reason=reason,
                     requests=len(self.journal), time_us=self.world.time_us, budget=self.budget(),
                     **self.profile_info())

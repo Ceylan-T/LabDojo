@@ -55,6 +55,7 @@ class Trial:
         overrides = {} if overrides is None else overrides
         if not isinstance(overrides, dict) or not overrides.keys() <= task.budget.keys() | {"model_calls"}:
             raise ValueError("unknown budget key")
+        overrides = dict(overrides)
         self.limits = limits({**task.budget, **overrides})
         if "model_calls" in self.limits and mode != "agent":
             raise ValueError("model_calls requires a host-metered --agent-command")
@@ -133,7 +134,7 @@ class Trial:
         remaining = {k: round(v - used[k], 3) for k, v in self.limits.items()}
         if type(used["time_s"]) is float:
             remaining["time_s"] = float(self.limits["time_s"] - self._seconds)
-        return {"limits": self.limits, "used": used, "remaining": remaining}
+        return {"limits": dict(self.limits), "used": used, "remaining": remaining}
 
     def view(self):
         brief = self.task.description(self.identity["lang"])
@@ -288,7 +289,7 @@ class Trial:
                 or type(result["passed"]) is not bool or type(result["score"]) not in (int, float)
                 or not 0 <= result["score"] <= 1 or not isinstance(result["details"], dict)):
             raise ValueError("invalid grade from task.py")
-        return {"task": self.task.info, "trial_id": self.identity["trial_id"], **self.profile_info(),
+        return {"task": dict(self.task.info), "trial_id": self.identity["trial_id"], **self.profile_info(),
                 "mode": self.identity["mode"], "model": self.identity["model"],
                 "status": self.status, "strict_pass": result["passed"], "score": result["score"],
                 "details": result["details"], "resources": self.budget(), "elapsed_ms": self.at,
@@ -301,9 +302,10 @@ class Trial:
             self._world.close()
 
     def record(self):
-        data = {"identity": self.identity, "files": self.task.files, "journal": self.journal,
-                "state_sha256": digest(self.state),
-                "report": None if self.status == "open" else self.grade()}
+        # Detach the record from the live trial so later transitions cannot invalidate its digest.
+        data = clone({"identity": self.identity, "files": self.task.files, "journal": self.journal,
+                      "state_sha256": digest(self.state),
+                      "report": None if self.status == "open" else self.grade()})
         return {**data, "sha256": digest(data)}
 
     @classmethod

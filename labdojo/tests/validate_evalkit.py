@@ -185,6 +185,63 @@ class Evaluation(unittest.TestCase):
         if os.name == "posix":
             self.assertFalse((trial / "record.json").stat().st_mode & 0o077)
 
+    def test_task_description_is_a_snapshot(self):
+        task = example()
+        saved = parse(canonical(task.description("en")))
+        view = task.description("en")
+        view["task"]["id"] = "edited"
+        view["budget"]["reads"] = 0
+        view["parameters"]["weight_mg"] = 0
+        self.assertEqual(task.description("en"), saved)
+
+    def test_record_snapshot_survives_later_requests(self):
+        run = Trial(example(), seed=11)
+        first = run.record()
+        expected = parse(canonical(first))
+        self.assertTrue(run.request(MEASURE)["ok"])
+        self.assertEqual(first, expected)
+        self.assertEqual(Trial.replay(first).record(), expected)
+        self.assertEqual(run.record(), Trial.replay(run.record()).record())
+
+    def test_trial_snapshots_do_not_mutate_live_state(self):
+        run = driver.play(Trial(example(), seed=11))
+        expected = parse(canonical(run.record()))
+        record = run.record()
+        record["identity"]["seed"] = 18
+        record["files"]["instruction.md"] = "changed"
+        record["journal"][0]["receipt"]["event"]["observation"]["reading_mg"] = 5
+        report = run.grade()
+        report["task"]["id"] = "changed"
+        report["resources"]["limits"]["reads"] = 0
+        budget = run.budget()
+        budget["limits"]["time_s"] = 1
+        self.assertEqual(run.record(), expected)
+        self.assertEqual(Trial.replay(run.record()).record(), expected)
+
+    def test_trial_freezes_budget_overrides(self):
+        overrides = {"reads": 1}
+        run = Trial(example(), seed=11, overrides=overrides)
+        overrides["reads"] = 0
+        self.assertTrue(run.request(MEASURE)["ok"])
+        self.assertEqual(run.identity["overrides"], {"reads": 1})
+        self.assertEqual(run.record(), Trial.replay(run.record()).record())
+
+    def test_loaded_task_freezes_input_files(self):
+        files = read_files(ROOT / "examples" / "balance")
+        task = Task.load(files)
+        original = dict(files)
+        files["instruction.md"] = "changed"
+        self.assertEqual(task.files, original)
+
+    def test_replayed_trial_freezes_input_files(self):
+        run = driver.play(Trial(example(), seed=11))
+        record = run.record()
+        expected = parse(canonical(record))
+        resumed = Trial.replay(record)
+        record["files"]["instruction.md"] = "changed again"
+        self.assertEqual(resumed.record(), expected)
+        self.assertEqual(run.record(), expected)
+
     def test_rejected_step_rolls_back_even_after_mutation(self):
         run = Trial(example("queue"), overrides={"reads": 0})
         before = digest(run.state)

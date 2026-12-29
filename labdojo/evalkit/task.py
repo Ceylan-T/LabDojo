@@ -121,6 +121,7 @@ class Task:
                 or not files.keys() <= set(FILES) or any(
                     type(x) is not str or not x.strip() or len(x.encode()) > MAX_BYTES for x in files.values())):
             raise ValueError("invalid author package")
+        files = dict(files)  # Keep the author snapshot independent of the caller.
         cfg = tomllib.loads(files["task.toml"])
         meta = cfg.get("task")
         if (not cfg.keys() <= {"task", "budget", "parameters"} or not isinstance(meta, dict)
@@ -165,5 +166,5 @@ class Task:
         return self.files.get(name, self.files["instruction.md"])
 
     def description(self, language):
-        return {"protocol": PROTOCOL, "task": self.info, "instructions": self.brief(language),
-                "parameters": self.parameters, "budget": self.budget, "task_sha256": digest(self.files)}
+        return {"protocol": PROTOCOL, "task": dict(self.info), "instructions": self.brief(language),
+                "parameters": clone(self.parameters), "budget": dict(self.budget), "task_sha256": digest(self.files)}
