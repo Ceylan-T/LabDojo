@@ -55,6 +55,9 @@ from labdojo.simulator.sample_clock import (
 from labdojo.simulator.station_protocol import check_monotonic_time
 
 
+# This key is reserved even on clocks used without a host material ledger.
+_MATERIAL_LEDGER_KEY = "__labworld_clock_material__"
+
 STAGES: tuple[str, ...] = PROCESS_ORDER
 STAGE_INDEX: Mapping[str, int] = MappingProxyType({name: idx for idx, name in enumerate(STAGES)})
 
@@ -242,6 +245,8 @@ class ProcessHook:
 
     def __post_init__(self) -> None:
         _check_nonempty_str(self.hook_id, name="hook_id")
+        if self.hook_id == _MATERIAL_LEDGER_KEY:
+            raise ValueError("Reserved material account")
         if not isinstance(self.stage, str) or self.stage not in STAGE_INDEX:
             raise ValueError(f"stage must be one of {STAGES}, got {self.stage!r}")
         object.__setattr__(self, "step_s", _check_positive_finite(self.step_s, name="step_s"))
@@ -525,6 +530,8 @@ class UnifiedLabClock(IntegratedClock):
             inert_bead_resuspension=inert_bead_resuspension,
             inert_bead_rcf=inert_bead_rcf,
         )
+        # A host may supply a pure observer. Standalone clocks do not load world models.
+        self.material_receipt: Callable[[str | None, Well, Well], Mapping[str, float]] | None = None
         self._hooks: dict[str, ProcessHook] = {}
         self._hook_states: dict[str, _PlateHookState] = {}
         self._history_pins: dict[str, dict[str, float]] = {}
@@ -1270,11 +1277,8 @@ class UnifiedLabClock(IntegratedClock):
                     continue
                 if area_check is not None:
                     area_check.check_builtin(self, ident, tracked, tracked, (k - 1) * step, k * step)
-                self._apply(ident, tracked, tracked, (k - 1) * step, k * step)
-                if tracked.exposure and ident in ("reaction", "culture"):
-                    self._step_sample_types(
-                        ident, tracked, tracked.plate.wells, tracked.exposure, (k - 1) * step, k * step
-                    )
+                self._apply_builtin_stage(ident, tracked, tracked, tracked.exposure, (k - 1) * step,
+                                          k * step, True, hstate.ledger)
                 tracked.done[ident] = k
                 following = self._next_active(tracked, ident, k + 1, time_s)
                 if following is None:
@@ -1304,6 +1308,19 @@ class UnifiedLabClock(IntegratedClock):
         self._prune_plate_history(tracked)
 
     # ------------------------------------------------------------------ hook execution & partial steps
+
+    def _apply_builtin_stage(self, name, target, tracked, exposure, low, high, active, ledger):
+        wells = target.plate.wells
+        receipt = self.material_receipt
+        before = dict(wells) if receipt is not None and name == "culture" else {}
+        if active:
+            self._apply(name, target, tracked, low, high)
+        if exposure and name in ("reaction", "culture"):
+            self._step_sample_types(name, tracked, wells, exposure, low, high)
+        if receipt is not None:
+            for wn, initial in before.items():
+                if metrics := receipt(None, initial, wells[wn]):
+                    _merge_hook_ledger_deltas(ledger, wn, {_MATERIAL_LEDGER_KEY: metrics})
 
     def _apply_hook(
         self,
@@ -1392,6 +1409,10 @@ class UnifiedLabClock(IntegratedClock):
 
             if new_well is not None and new_well is not well:
                 _validate_hook_well_change(hook, well, new_well, well_capacity_ul=well_cap)
+                receipt = self.material_receipt
+                if receipt is not None and (metrics := receipt(hook.hook_id, well, new_well)):
+                    dest = hstate.ledger if scratch_ledger is None else scratch_ledger
+                    _merge_hook_ledger_deltas(dest, well_name, {_MATERIAL_LEDGER_KEY: metrics})
                 wells[well_name] = new_well
 
     def _apply_partial_steps(
@@ -1408,12 +1429,10 @@ class UnifiedLabClock(IntegratedClock):
 
         for stage_name in STAGES:
             low = tracked.done[stage_name] * self.steps[stage_name]
-            if any(self._process_active(stage_name, piece[1]) for piece in self._pieces(tracked, low, self.time_s)):
-                if area_check is not None:
-                    area_check.check_builtin(self, stage_name, scratch, tracked, low, self.time_s)
-                self._apply(stage_name, scratch, tracked, low, self.time_s)
-            if exposure and stage_name in ("reaction", "culture"):
-                self._step_sample_types(stage_name, tracked, scratch.plate.wells, exposure, low, self.time_s)
+            active = any(self._process_active(stage_name, p[1]) for p in self._pieces(tracked, low, self.time_s))
+            if active and area_check is not None:
+                area_check.check_builtin(self, stage_name, scratch, tracked, low, self.time_s)
+            self._apply_builtin_stage(stage_name, scratch, tracked, exposure, low, self.time_s, active, scratch_ledger)
             if hstate is not None:
                 for hook in self.hooks(stage=stage_name):
                     hook_low = hstate.done.get(hook.hook_id, 0) * hook.step_s
@@ -1453,7 +1472,22 @@ class UnifiedLabClock(IntegratedClock):
         hstate = self._hook_states.get(plate.id)
         if hstate is None:
             return {}
-        return deepcopy(hstate.ledger)
+        return deepcopy({k: v for k, v in hstate.ledger.items() if k != _MATERIAL_LEDGER_KEY})
+
+    def material_view(self, plate: Any) -> tuple[dict[str, Well], dict[str, Any]]:
+        """Return wells and counters at one instant, including uncommitted grid tails."""
+        self._require_tracked(plate)
+        hstate = self._hook_states[plate.id]
+        combined = deepcopy(hstate.ledger)
+        previous = self._scratch_hook_ledger
+        self._scratch_hook_ledger = combined
+        try:
+            wells = self.view(plate)
+        finally:
+            self._scratch_hook_ledger = previous
+        for name, deltas in hstate.pending_ledger.items():
+            _merge_hook_ledger_deltas(combined, name, deltas)
+        return wells, combined
 
     def ledger(self) -> dict[str, Any]:
         """Evaluator view extending ``IntegratedClock.ledger()`` with hook steps and ledgers."""
@@ -1466,7 +1500,7 @@ class UnifiedLabClock(IntegratedClock):
                     plate_ledger["hook_steps"] = {
                         hook.hook_id: hstate.done.get(hook.hook_id, 0) for hook in self.hooks()
                     }
-                    plate_ledger["hook_ledger"] = deepcopy(hstate.ledger)
+                    plate_ledger["hook_ledger"] = self.hook_ledger(self._plates[plate_id].plate)
         return result
 
 

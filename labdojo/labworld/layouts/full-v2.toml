@@ -1,0 +1,130 @@
+# 合成磁悬浮环线。沿用项目原环线的外圈顺序和 11 个停靠位，扩展两侧工位。
+# 时间采用软件回归用例的假设值，仅用于仿真预算，不代表几何验证或实机速度。
+id = "full-v2"
+schema_version = 1
+base = "full-v1"
+track = "maglev_line_multi_plate"
+move_duration_s = 1.25
+transfer_duration_s = 0.5
+additional_arm = "pf400_z750"
+hotel_slots = 20
+
+# 由原产线外圈顺序决定相邻关系。manual 是原环线的人工停靠口，没有设备。
+[anchors]
+dock_hotel = "plate_hotel"
+dock_flex = "flex"
+dock_mda4s = "plate_sealer"
+dock_ksA = "plate_shaker"
+dock_ksB = "incubated_shaker"
+dock_manual = "manual"
+dock_centrifuge = "centrifuge"
+dock_lionheart = "cell_imager"
+dock_xpeel = "plate_peeler"
+dock_readerA = "A"
+dock_readerB = "B"
+
+[insert_after]
+dock_flex = [
+  "acoustic_dispenser", "liquid_handler_8ch", "reagent_dispenser",
+  "liquid_handler_96",
+]
+dock_ksB = [
+  "cytiva_biacoret200", "liconic_stx44_dc2sa", "malvern_peaqdsc_automated",
+  "mermade_192e", "nephelostar_plus", "plate_washer",
+  "protein_nanodsf", "proteinsimple_maurice", "qubit_flex",
+  "revvity_labchip_gxii_touch", "seqstudio", "unchained_aunty",
+  "unchained_lunatic", "unchained_sunscreen", "waters_halo_aura_plus",
+  "agilent_1260sfc", "agilent_gc8890b", "agilent_hs8697",
+  "antonpaar_monowave400", "binder_kbf", "biotage_extrahera",
+  "buchi_lyo", "cem_libertyblue", "elementar_varioel",
+  "hamilton_microlab_star", "inheco_scila_odtc_thermoshake", "kingfisher_flex",
+  "metrohm_omnis", "powder_dosing_station", "rigaku_xrd",
+  "shimadzu_icpms2030", "sms_dvs", "spt_mosquito_hv",
+  "ta_dsc2500", "tecan_fluent_evo", "thermo_dionexintegrion",
+  "tube_decapper",
+]
+dock_manual = [
+  "unchained_uncle", "thermo_orbitrapexploris", "thermo_cytomat_incubator",
+  "ta_tga5500", "syrris_asiadiscovery", "spt_dragonfly_discovery",
+  "shimadzu_tocl", "sciex_pa800", "radleys_mya4",
+  "mt_mp70", "metrohm_899", "integra_viaflo_96",
+  "ignite", "gridion_mk1", "cytiva_oligosynt",
+  "cedex_hires", "biotage_selekt", "bionex_hig_centrifuge",
+  "beckman_biomek_i5_i7", "agilent_vspin_centrifuge", "agilent_hplc1260",
+  "agilent_1290infinity", "wyatt_dynapro_pr3", "vacuum_concentrator",
+  "unchained_stunner", "unchained_big_tuna", "telesis_bioxp_9600",
+  "rgb_imager", "qpcr_cycler", "protein_sec",
+  "protein_bli", "plate_incubator", "microvolume_uv",
+  "malvern_peaqitc_automated", "bd_facsariaiii", "liconic_stx44_dfsa",
+  "hte_96well_reactor", "carterra_lsa_lsaxt", "agilent_5400",
+]
+
+# 每站独立的实例，其余站按 additional_arm 生成新实例。既有手臂保留原 ID。
+[arms]
+A = "armA"
+B = "armB"
+flex = "arx_x5"
+plate_shaker = "ufactory_xarm6"
+plate_sealer = "pf400_ext_z1160"
+plate_peeler = "pf400_z1160"
+plate_hotel = "pf400_z750"
+
+# 只绑定明确支持 96 孔板的外部入口。未列设备只允许台前交接。
+# 板库需通过 bench.handoff 和专用存取命令，绝不由机械臂跨过交接口。
+[seats]
+A = "tray"
+B = "tray"
+acoustic_dispenser = "destination"
+agilent_5400 = "tray"
+bd_facsariaiii = "plate"
+carterra_lsa_lsaxt = "plate_nest"
+cell_imager = "nest"
+centrifuge = "rotor"
+cytiva_biacoret200 = "rack"
+flex = "destination"
+hte_96well_reactor = "block"
+incubated_shaker = "platform"
+liconic_stx44_dc2sa = "transfer"
+liconic_stx44_dfsa = "transfer"
+liquid_handler_8ch = "destination"
+liquid_handler_96 = "destination"
+malvern_peaqdsc_automated = "plate_1"
+malvern_peaqitc_automated = "plate1"
+mermade_192e = "plate_a"
+microvolume_uv = "sample_deck"
+nephelostar_plus = "plate"
+plate_incubator = "shelf"
+plate_peeler = "nest"
+plate_sealer = "carrier"
+plate_shaker = "nest"
+plate_washer = "nest"
+protein_bli = "sample_tray"
+protein_nanodsf = "sample_tray"
+protein_sec = "sample_tray"
+proteinsimple_maurice = "plate"
+qpcr_cycler = "block"
+qubit_flex = "strip"
+reagent_dispenser = "plate"
+revvity_labchip_gxii_touch = "plate_nest"
+rgb_imager = "nest"
+seqstudio = "plate"
+telesis_bioxp_9600 = "template_plate"
+unchained_aunty = "tray"
+unchained_big_tuna = "filter_plate"
+unchained_lunatic = "tray"
+unchained_stunner = "tray"
+unchained_sunscreen = "aqueous_plate"
+vacuum_concentrator = "1"
+waters_halo_aura_plus = "plate_nest"
+wyatt_dynapro_pr3 = "plate"
+
+# 除首选入口外，可由本站机械臂逐一装卸的同规格板位。
+# 不把机内储架、试剂盒、收集与废液专位当作通用进板口。
+[extra_seats]
+flex = ["source"]
+liquid_handler_8ch = ["source"]
+liquid_handler_96 = ["source"]
+malvern_peaqdsc_automated = ["plate_2", "plate_3", "plate_4", "plate_5", "plate_6"]
+malvern_peaqitc_automated = ["plate2", "plate3", "plate4"]
+mermade_192e = ["plate_b"]
+vacuum_concentrator = ["2", "3", "4", "5", "6"]

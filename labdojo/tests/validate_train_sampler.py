@@ -20,7 +20,7 @@ from labdojo.train.sampler import (
     sample_groups,
 )
 
-EXPECTED_TASKS = ("balance", "queue", "reader", "colorimeter", "dispatch")
+EXPECTED_TASKS = ("balance", "queue", "reader", "colorimeter", "dispatch", "labworld-transfer")
 EXPECTED_FIELDS = ("task", "seed", "group_id", "rollout_id", "policy_seed", "policy_version")
 
 

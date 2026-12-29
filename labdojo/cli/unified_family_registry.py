@@ -33,7 +33,8 @@ from labdojo.simulator.labware import CARRIER_FORMATS, SBS_RACK_FORMATS, Carrier
 from labdojo.simulator.sample_clock import Conditions
 
 from .errors import StationFault, UnsupportedAction
-
+from . import unified_material as _um
+from .unified_world_positions import all_known_carrier_format_names
 
 UNIFIED_FULL_FAMILIES_FLAG: str = "unified_full_families"
 INERT_DEPTH_SAMPLING_FLAG: str = "inert_depth_sampling"
@@ -186,14 +187,12 @@ INERT_DEPTH_WORLD_ACTIONS: tuple[str, ...] = (
     "advance",
 )
 
-
 def full_families_enabled(target: Any) -> bool:
     """Return True if ``unified_full_families`` is enabled on a Session, UnifiedWorldSession, or snapshot."""
     if isinstance(target, Mapping):
         return bool(target.get(UNIFIED_FULL_FAMILIES_FLAG, False))
     us = getattr(target, "unified_session", target)
     return bool(getattr(us, UNIFIED_FULL_FAMILIES_FLAG, False))
-
 
 def inert_depth_enabled(target: Any) -> bool:
     """Return True if ``inert_depth_sampling`` is enabled on a Session, UnifiedWorldSession, or snapshot."""
@@ -202,10 +201,8 @@ def inert_depth_enabled(target: Any) -> bool:
     us = getattr(target, "unified_session", target)
     return bool(getattr(us, INERT_DEPTH_SAMPLING_FLAG, False))
 
-
 def any_family_extension_enabled(target: Any) -> bool:
     return full_families_enabled(target) or inert_depth_enabled(target)
-
 
 def sanitize_public_payload(value: Any) -> Any:
     """Strip any forbidden hidden/evaluator keys recursively so public CLI/MCP output stays S2-clean."""
@@ -219,17 +216,14 @@ def sanitize_public_payload(value: Any) -> Any:
         return [sanitize_public_payload(item) for item in value]
     return deepcopy(value)
 
-
 def make_exec_err(error_id: str, message: str, fix: str | None = None) -> Exception:
     from labdojo.simulator.device_commands import DEFINED_ERRORS
     return DefinedExecutionError(error_id, message, fix) if error_id in DEFINED_ERRORS else StationFault(error_id, message, fix)
-
 
 def _seed_to_int(seed: int | str) -> int:
     if isinstance(seed, int) and not isinstance(seed, bool):
         return seed
     return sum((i + 1) * ord(ch) for i, ch in enumerate(str(seed))) % (2**31 - 1)
-
 
 def resolve_family_carrier_format(name: str) -> CarrierFormat:
     """Resolve any carrier format across labware.CARRIER_FORMATS, SBS_RACK_FORMATS, and Wave U2 family adapters."""
@@ -257,28 +251,6 @@ def resolve_family_carrier_format(name: str) -> CarrierFormat:
         return GRIDION_FLOW_CELL_FORMAT
     raise ValueError(f"Unknown unified carrier format {name!r}")
 
-
-def all_known_carrier_format_names() -> frozenset[str]:
-    """Return every known carrier format name across labware and all Wave U2 family adapters."""
-    from labdojo.simulator.world_analytical_family_adapter import ANALYTICAL_CARRIER_FORMATS
-    from labdojo.simulator.world_biophysics_family_adapter import BIOPHYSICS_EXTRA_FORMATS
-    from labdojo.simulator.world_dna_family_adapter import DNA_EXTRA_FORMATS
-    from labdojo.simulator.world_gridion_adapter import GRIDION_FLOW_CELL_FORMAT_NAME
-    from labdojo.simulator.world_synthesis_family_adapter import SYNTHESIS_CARRIER_FORMATS
-    from labdojo.simulator.world_workcell_station_adapters import PHASE3A_EXTRA_FORMATS
-
-    return (
-        frozenset(CARRIER_FORMATS)
-        | frozenset(SBS_RACK_FORMATS)
-        | frozenset(ANALYTICAL_CARRIER_FORMATS)
-        | frozenset(SYNTHESIS_CARRIER_FORMATS)
-        | frozenset(PHASE3A_EXTRA_FORMATS)
-        | frozenset(BIOPHYSICS_EXTRA_FORMATS)
-        | frozenset(DNA_EXTRA_FORMATS)
-        | frozenset((GRIDION_FLOW_CELL_FORMAT_NAME,))
-    )
-
-
 def register_full_family_adapter(
     world: LabWorld,
     *,
@@ -291,11 +263,19 @@ def register_full_family_adapter(
     dev_hidden: Mapping[str, Any],
     dev_faults: Mapping[int, str],
     existing_adapters: Mapping[str, Any],
+    legacy_r1_slots: bool = True,
 ) -> Any:
     """Instantiate and register any Wave U2 family adapter on ``world`` using public factories only."""
     seed_int = _seed_to_int(dev_seed)
     hidden_meta = dict(dev_hidden.get("hidden_meta", {})) if isinstance(dev_hidden.get("hidden_meta"), Mapping) else {}
     pub_meta = dict(public_meta)
+    if world.material_version == 2 and asset in _um.specialized.ASSETS:
+        return _um.specialized.attach(world, asset, device_id=device_id, seed=dev_seed, ambient_c=ambient_c,
+                                      public_meta=pub_meta, hidden_meta=hidden_meta, faults=dev_faults)
+    if world.material_version == 2 and _um.generic_station(asset):
+        from labdojo.simulator.world_workcell_station_adapters import build_phase3a_station_adapter
+        return build_phase3a_station_adapter(asset, device_id=device_id, world=world,
+                                            prefer_dedicated=False, public_meta=pub_meta, hidden_meta=hidden_meta)
 
     if asset in ANALYTICAL_FAMILY_ASSETS:
         from labdojo.simulator.world_analytical_family_adapter import (
@@ -405,6 +385,7 @@ def register_full_family_adapter(
         return attach_simready_device(
             world,
             asset,
+            legacy_r1_slots=legacy_r1_slots,
             device_id=device_id,
             seed=seed_int,
             ambient_c=ambient_c,
@@ -445,7 +426,6 @@ def register_full_family_adapter(
         public_meta=pub_meta or None,
         hidden_meta=hidden_meta or None,
     )
-
 
 def build_seeded_family_carrier(
     carrier_id: str,
@@ -552,12 +532,14 @@ def build_seeded_family_carrier(
         carrier.plate.wells[wname] = wobj
     return carrier
 
-
 def is_full_family_adapter(adapter: Any) -> bool:
     """Return True if ``adapter`` is one of the Wave U2 full-family adapters (not legacy 7 empty slices)."""
     cls_mod = type(adapter).__module__
     return cls_mod in (
         "labdojo.simulator.world_workcell_station_adapters",
+        "labdojo.simulator.world_ignite_adapter",
+        "labdojo.simulator.world_sbs_batch1_adapters",
+        "labdojo.simulator.world_sbs_batch2_adapters",
         "labdojo.simulator.world_physchem_family_adapter",
         "labdojo.simulator.world_cell_bead_family_adapter",
         "labdojo.simulator.world_analytical_family_adapter",
@@ -571,7 +553,6 @@ def is_full_family_adapter(adapter: Any) -> bool:
         "labdojo.simulator.world_simready_r2_adapters",
         "labdojo.simulator.world_simready_r3_adapters",
     )
-
 
 def summarize_full_family_capabilities(
     world: LabWorld, device_id: str, asset: str, adapter: Any, official_ops: bool,
@@ -590,9 +571,6 @@ def summarize_full_family_capabilities(
             }
     actions = tuple(full_family_device_action_schemas(asset, adapter).keys())
     return family, actions or ("custody",), slot_caps, "unified_world_family", official_ops
-
-
-# ------------------------------------------------------------------ world & device action schemas
 
 
 def extra_world_action_schemas(snapshot: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
@@ -680,7 +658,6 @@ def extra_world_action_schemas(snapshot: Mapping[str, Any]) -> dict[str, dict[st
             "budget": ["actions", "time_s"],
         }
     return actions
-
 
 def full_family_device_action_schemas(asset: str, adapter: Any | None = None) -> dict[str, dict[str, Any]]:
     """Return public CLI/MCP call action schemas for a Wave U2 full-family device."""
@@ -939,11 +916,11 @@ def full_family_device_action_schemas(asset: str, adapter: Any | None = None) ->
         "recover": {"description": f"Clear faulted state on {asset}.", "arguments": {}, "preconditions": "device faulted", "synchronous": True, "budget": ["actions"]},
     }
 
-
 def describe_full_family_target(snapshot: Mapping[str, Any], target: str, action: str | None = None) -> dict[str, Any]:
     """Return describe schema for a Wave U2 full-family device."""
     dev = snapshot["devices"][target]
-    actions = full_family_device_action_schemas(dev["asset"])
+    actions = (_um.schemas(dev["asset"], transport=dev.get("transport")) if snapshot.get("material_version") == 2
+               else full_family_device_action_schemas(dev["asset"]))
     if action is not None:
         if action not in actions:
             raise UnsupportedAction(f"Action {action!r} is not enabled on {target!r}", f"use describe {target}")
@@ -953,7 +930,6 @@ def describe_full_family_target(snapshot: Mapping[str, Any], target: str, action
         "handoff_mode": dev["handoff_mode"], "capabilities": list(dev["capabilities"]),
         "slots": list(dev["slots"]), "actions": actions, "settings": {},
     }
-
 
 __all__ = [
     "ALL_FAMILY_ASSET_GROUPS",

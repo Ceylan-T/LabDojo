@@ -21,15 +21,18 @@ class Rollout:
 
 def _reference(spec):
     folder, _, _ = _episode_inputs(spec)
-    return Task.load(read_files(folder), trust=folder).code.reference
+    reference = getattr(Task.load(read_files(folder), trust=folder).code, "reference", None)
+    if not callable(reference):
+        raise ValueError(f"task {spec.task!r} does not provide reference(view)")
+    return reference
 
 
 def check_solvable(spec: EpisodeSpec):
     """Filter training combinations the installed reference cannot complete."""
-    reference = _reference(spec)
-    example = rollout(spec, lambda view, previous: reference(view))
+    example = rollout(spec, example_policy(spec, "reference", 0))
     if not example.grade["strict_pass"]:
-        raise ValueError(f"reference cannot complete task {spec.task} under this budget")
+        name = spec.task if type(spec.task) is str else spec.task.info["id"]
+        raise ValueError(f"reference cannot complete task {name} under this budget")
     return example.record["identity"]["runtime"]
 
 
@@ -48,14 +51,18 @@ def rollout(spec: EpisodeSpec, policy: Callable[[dict, dict | None], dict]) -> R
                 break
             view, previous = step.view, step.receipt
         record = env.finish()
-        return Rollout(record, turns, verify_reward(record, spec))
     finally:
         env.close()
+    return Rollout(record, turns, verify_reward(record, spec))
 
 
 def example_policy(spec, name, policy_seed):
     """Explicit baselines. The reference receives public views only."""
     if name == "reference":
+        if type(spec.task) is not str:
+            from .world import reference_policy
+
+            return reference_policy(_episode_inputs(spec)[0])
         reference = _reference(spec)
         return lambda view, previous: reference(view)
     if name not in ("random", "fixed") or spec.task != "dispatch":

@@ -3,6 +3,7 @@
 from dataclasses import asdict, dataclass
 from math import ceil
 from time import perf_counter
+from typing import TYPE_CHECKING
 
 from labdojo.evalkit.engine import runtime_id
 from labdojo.evalkit.task import canonical, digest, read_files
@@ -13,10 +14,13 @@ from .rollout import check_solvable, example_policy, rollout
 from .sampler import sample_groups
 from .traces import new_output, training_sample, verify_batch, write_json
 
+if TYPE_CHECKING:
+    from labdojo.evalkit.world.spec import Task as WorldTask
+
 
 @dataclass(frozen=True)
 class BatchSpec:
-    task: str
+    task: "str | WorldTask"
     seeds: list[int]
     group_size: int = 4
     sampling_seed: int = 0
@@ -27,19 +31,42 @@ class BatchSpec:
     limits: dict | None = None
     profile: dict | None = None
 
+    def __post_init__(self):
+        # Archive inputs are data, never directories or Python entry points.
+        if type(self.task) is dict:
+            from .world import unpack
+
+            object.__setattr__(self, "task", unpack(self.task))
+
+    def manifest_config(self):
+        data = asdict(self)
+        if type(self.task) is not str:
+            files = data["task"]["files"]
+            data["task"] = {"files": files, "task_sha256": digest(files)}
+        return data
+
 
 def spec_for(config, seed):
     return EpisodeSpec(config.task, seed, config.lang, config.limits, config.profile, config.max_turns)
 
 
 def members(config):
+    return _members(config)
+
+
+def _members(config, *, recorded_world=None):
     if not isinstance(config.seeds, list) or not config.seeds:
         raise ValueError("provide a nonempty seed list")
     first = spec_for(config, config.seeds[0])
     folder, overrides, profile = _episode_inputs(first)
     # Even same-task, same-seed episodes must not mix configurations.
-    version = digest([runtime_id(), read_files(folder), config.policy, config.lang,
-                      config.max_turns, overrides, profile])
+    if type(config.task) is str:
+        runtime, files = runtime_id(), read_files(folder)
+    else:
+        from labdojo.evalkit.world.runtime import runtime_id as world_runtime
+
+        runtime, files = recorded_world or world_runtime(), folder.files
+    version = digest([runtime, files, config.policy, config.lang, config.max_turns, overrides, profile])
     return sample_groups(config.seeds, task=config.task, group_size=config.group_size,
                          sampling_seed=config.sampling_seed, policy_version=version, split=config.split)
 
@@ -90,7 +117,7 @@ def collect(config: BatchSpec, out, *, workers=1, timeout_s=30.0, retries=0):
             if member.group_id not in failures:
                 stream.write(canonical(sample) + "\n")
                 rewards.setdefault(member.group_id, set()).add(sample["reward"])
-    manifest = {"format": "labdojo.train.batch.v1", "config": asdict(config), "items": items}
+    manifest = {"format": "labdojo.train.batch.v1", "config": config.manifest_config(), "items": items}
     write_json(root / "manifest.json", {**manifest, "sha256": digest(manifest)})
     stats = verify_batch(root, expected=digest(manifest))
     times = sorted(r.elapsed_s for r in results)

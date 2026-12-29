@@ -7,6 +7,7 @@ Service.evaluator_log() 获取。
 from __future__ import annotations
 
 import argparse
+import errno
 from collections.abc import Callable
 import json
 import os
@@ -17,6 +18,9 @@ import socketserver
 import sys
 import threading
 from time import monotonic
+
+from labdojo.labworld import CONNECTED_LAYOUT_ID, named_commands
+from labdojo.labworld.transport import MODES as TRANSPORT_MODES, NAMED_VERSION
 
 from .core import Core
 from .receipt import (
@@ -58,21 +62,33 @@ def _response(receipt):
     return {"receipt": receipt.to_dict(), "exit_code": receipt.exit_code}
 
 
-def _write_token_file(path: Path, token: str) -> None:
+def _unlink_owned(path: Path, created: os.stat_result | None) -> None:
+    """Never remove a different endpoint that has taken over the same path."""
+    if created is None:
+        return
+    try:
+        current = path.lstat()
+        if os.path.samestat(created, current) and current.st_ctime_ns == created.st_ctime_ns:
+            path.unlink()
+    except FileNotFoundError:
+        pass
+
+
+def _write_token_file(path: Path, token: str) -> os.stat_result:
     path.parent.mkdir(parents=True, exist_ok=True)
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
-    fd = os.open(str(path), flags, TOKEN_FILE_MODE)
+    # Reserve the credential before advertising the socket. A live pair, a
+    # symlink or a token file left by somebody else must never be truncated.
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, TOKEN_FILE_MODE)
     try:
         os.fchmod(fd, TOKEN_FILE_MODE)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        with os.fdopen(fd, "w", encoding="utf-8", closefd=False) as handle:
             handle.write(token + "\n")
-    except Exception:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
+        return os.fstat(fd)
+    except BaseException:
+        _unlink_owned(path, os.fstat(fd))
         raise
-    os.chmod(path, TOKEN_FILE_MODE)
+    finally:
+        os.close(fd)
 
 
 class _UnixSessionServer(socketserver.ThreadingUnixStreamServer):
@@ -82,18 +98,25 @@ class _UnixSessionServer(socketserver.ThreadingUnixStreamServer):
     def __init__(self, socket_path: str, service: Service):
         self.service = service
         super().__init__(socket_path, _SessionRequestHandler, bind_and_activate=False)
-        self.server_bind()
-        self.server_activate()
+        self.created = None
+        try:
+            self.server_bind()
+            self.server_activate()
+        except BaseException:
+            self.server_close()
+            _unlink_owned(Path(socket_path), self.created)
+            raise
 
     def server_bind(self) -> None:
         path = Path(self.server_address)
         path.parent.mkdir(parents=True, exist_ok=True)
-        if path.exists() or path.is_symlink():
-            path.unlink()
+        # Rely on the kernel's exclusive bind, including concurrent launches.
         old_umask = os.umask(0o177)
         try:
             super().server_bind()
+            self.created = path.lstat()
             os.chmod(path, SOCKET_MODE)
+            self.created = path.lstat()
         finally:
             os.umask(old_umask)
 
@@ -177,21 +200,38 @@ class Service:
         self,
         socket_path: str | Path,
         token_file: str | Path,
-        scenario: str | Path = DEFAULT_SCENARIO,
+        scenario: str | Path | None = None,
         *,
         caller_id: str = DEFAULT_CALLER_ID,
         session: Session | None = None,
         allow_mcp: bool = False,
+        transport_mode: str | None = None,
+        named_devices: bool = False,
     ):
+        if session is not None and transport_mode is not None:
+            raise UnifiedWorldConfigError("InvalidConfig", "An existing session owns its transport mode")
         self.socket_path = Path(socket_path)
         self.token_file = Path(token_file)
-        self.scenario = Path(scenario)
+        self.scenario = Path(DEFAULT_SCENARIO if scenario is None else scenario)
         self.caller_id = caller_id
         self.allow_mcp = allow_mcp
-        self.session = session if session is not None else Session(self.scenario)
+        self.session = session if session is not None else Session(scenario, transport_mode=transport_mode)
+        # Host-embedded legacy benchmarks keep their frozen wire protocol.
+        # Interactive CLI launches also name devices in custom workcells.
+        world = getattr(self.session, "unified_session", None)
+        self.named_devices = named_devices or (
+            world is not None and world.layout_id == CONNECTED_LAYOUT_ID
+            and self.session.task_version >= NAMED_VERSION)
         self.token = secrets.token_hex(32)
-        _write_token_file(self.token_file, self.token)
-        self._server = _UnixSessionServer(str(self.socket_path), self)
+        self._credential = None
+        try:
+            self._credential = _write_token_file(self.token_file, self.token)
+            self._server = _UnixSessionServer(str(self.socket_path), self)
+        except BaseException:
+            _unlink_owned(self.token_file, self._credential)
+            if session is None:
+                self.session.close(reason="disconnected", interface="cli")
+            raise
         self._thread: threading.Thread | None = None
         self._lifecycle = threading.Condition()
         self._active_requests = 0
@@ -310,8 +350,9 @@ class Service:
                     return None
                 return written
 
-            receipt = Core.execute(self.session, argv, interface=interface, caller=self.caller_id,
-                                   publish=publish_receipt if publish is not None else None)
+            execute = named_commands.execute if self.named_devices and interface == "cli" else Core.execute
+            receipt = execute(self.session, argv, interface=interface, caller=self.caller_id,
+                              publish=publish_receipt if publish is not None else None)
             return _response(receipt)
         finally:
             with self._lifecycle:
@@ -356,7 +397,10 @@ class Service:
                 self.session.close(reason="disconnected", interface="cli")
             finally:
                 try:
-                    self.socket_path.unlink(missing_ok=True)
+                    try:
+                        _unlink_owned(self.socket_path, self._server.created)
+                    finally:
+                        _unlink_owned(self.token_file, self._credential)
                 finally:
                     with self._lifecycle:
                         self._closed = True
@@ -385,18 +429,41 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--socket", required=True, help="Unix domain socket path (created with 0600 permissions).")
     add_service_options(parser)
     parser.add_argument("--token-file", required=True, help="Path to write the generated 0600 agent token file.")
-    parser.add_argument(
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument(
         "--scenario",
-        default=str(DEFAULT_SCENARIO),
-        help=f"Path to the scenario TOML file (default: {DEFAULT_SCENARIO.name}).",
+        default=None,
+        help="Use a scenario TOML with its own transport policy.",
+    )
+    source.add_argument(
+        "--transport-mode",
+        choices=TRANSPORT_MODES,
+        default=None,
+        help="Plate transport for a new full lab session. Defaults to auto.",
     )
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
+    if "LAB_SOCKET" in os.environ or "LAB_TOKEN_FILE" in os.environ:
+        print("labdojo serve: Use the host-assigned connection directly. [AssignedConnection]", file=sys.stderr)
+        return EXIT_VALIDATION_ERROR
     try:
-        service = Service(args.socket, args.token_file, args.scenario, allow_mcp=args.allow_mcp)
+        service = Service(
+            args.socket,
+            args.token_file,
+            args.scenario,
+            allow_mcp=args.allow_mcp,
+            transport_mode=args.transport_mode,
+            named_devices=True,
+        )
+    except OSError as error:
+        if error.errno in (errno.EADDRINUSE, errno.EEXIST, errno.ELOOP):
+            print("labdojo serve: Use a fresh socket and token file. [EndpointInUse]", file=sys.stderr)
+            return EXIT_VALIDATION_ERROR
+        print("labdojo serve: Cannot create local endpoints. [SessionUnavailable]", file=sys.stderr)
+        return EXIT_COMMUNICATION_ERROR
     except UnifiedWorldConfigError as error:
         message = {
             "MissingConfig": "Scenario or layout file or required field is missing.",

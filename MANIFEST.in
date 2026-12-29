@@ -1,4 +1,7 @@
-# README media stay in source archives. Ship only the listed training examples.
+# Reject automatic test collection outside the reviewed labdojo/tests inventory.
+prune tests
+prune test
+# README media and the Skill stay in the source archive.
 include examples/trl/grpo.py
 include examples/trl/sft.py
 include examples/trl/tiny_model.py
@@ -21,3 +24,6 @@ include assets/screenshots/instrument-wall.png
 include assets/screenshots/samples.png
 include assets/screenshots/scheduling.png
 include assets/screenshots/workcells.png
+include skills/labdojo/SKILL.md
+include skills/labdojo/agents/openai.yaml
+include skills/labdojo/references/reader.md

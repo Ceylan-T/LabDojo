@@ -32,11 +32,15 @@ class LocalLab:
     boundary, matching the CLI client.
     """
 
-    def __init__(self, scenario: str | Path | None = None):
-        from .cli import session
+    def __init__(
+        self,
+        scenario: str | Path | None = None,
+        *,
+        transport_mode: str | None = None,
+    ):
+        from .cli.session import Session
 
-        default = getattr(session, "SDK_SCENARIO", session.DEFAULT_SCENARIO)
-        self._session = session.Session(default if scenario is None else Path(scenario))
+        self._session = Session(scenario, transport_mode=transport_mode)
         self._closed = False
 
     def __enter__(self) -> LocalLab:
@@ -48,7 +52,7 @@ class LocalLab:
         self.close()
 
     def command(self, *tokens: str) -> dict[str, Any]:
-        """Pass separate CLI arguments, for example command("describe", "reader", "--available").
+        """Pass separate CLI arguments, for example command("describe", "clariostar_2", "--available").
 
         For ``batch FILE`` (without ``--text``), this trusted local SDK boundary
         reads ``FILE`` as UTF-8 and rewrites the arguments to ``batch --text``
@@ -57,7 +61,7 @@ class LocalLab:
         trusted local paths.
         """
         from .cli.client import _extract_json_flag, batch_file_error, rewrite_batch_argv
-        from .cli.core import Core
+        from .labworld import named_commands
 
         if self._closed:
             raise RuntimeError("This lab is closed")
@@ -68,7 +72,7 @@ class LocalLab:
             argv = rewrite_batch_argv(argv)
         except (OSError, ValueError):
             return batch_file_error().to_dict()
-        return Core.execute(self._session, argv, interface="cli", caller="python").to_dict()
+        return named_commands.execute(self._session, argv, interface="cli", caller="python").to_dict()
 
     def close(self) -> None:
         if not self._closed:

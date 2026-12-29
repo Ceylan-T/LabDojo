@@ -103,13 +103,16 @@ def _requests(rows):
     return requests
 
 
+def _strip_for_compare(record):
+    """Retain every deterministic field for both CLI and declarative replay."""
+    return canonical_json({k: v for k, v in record.items() if k not in _WALL_CLOCK_FIELDS})
+
+
 def _compare_rows(expected, actual):
     if len(expected) != len(actual):
         raise ReplayError(f"Action log length mismatch: {len(expected)} vs {len(actual)}")
     for left, right in zip(expected, actual, strict=True):
-        def normalized(row):
-            return canonical_json({k: v for k, v in row.items() if k not in _WALL_CLOCK_FIELDS})
-        reference, replayed = normalized(left), normalized(right)
+        reference, replayed = _strip_for_compare(left), _strip_for_compare(right)
         if reference != replayed:
             offset = _first_difference(reference, replayed)
             raise ReplayError(f"Action log mismatch at seq {left['seq']} ({left['record_type']}), byte offset {offset}")

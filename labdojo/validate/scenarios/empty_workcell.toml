@@ -1,0 +1,108 @@
+# Standalone synthetic empty-carrier three-device workcell for LabDojo Validate.
+# Zero liquids, zero biological samples, zero real hardware, zero test imports.
+
+workcell_id = "empty_three_device_cell"
+handoff_duration_s = 2.0
+parameter_lab = "validate_synthetic_cell"
+parameter_revision = "v1"
+
+layout_toml = '''
+schema_version = 1
+id = "validate_empty_three_device_cell_v1"
+
+[devices.reader]
+asset = "absorbance_reader"
+timed = true
+
+[devices.kbf]
+asset = "binder_kbf"
+cli_enabled = true
+cli_mode = "official_ops"
+anchor_slot_id = "1"
+
+[devices.shaker]
+asset = "plate_shaker"
+parameters = { min_speed_rpm = 200, max_speed_rpm = 1200, orbit_diameter_mm = 2.0 }
+
+[ports."bench.plate_1"]
+accepts = ["microplate_96"]
+label = "Bench Plate Slot 1"
+
+[ports."bench.plate_2"]
+accepts = ["microplate_96"]
+label = "Bench Plate Slot 2"
+
+[ports."bench.vial_1"]
+accepts = ["stability_vial"]
+label = "Bench Vial Slot 1"
+
+[ports."reader.tray"]
+device = "reader"
+asset_port = "tray"
+accepts = ["microplate_96"]
+
+[ports."kbf.1"]
+device = "kbf"
+asset_port = "1"
+accepts = ["stability_vial"]
+
+[ports."shaker.nest"]
+device = "shaker"
+asset_port = "nest"
+accepts = ["microplate_96"]
+'''
+
+scenario_toml = '''
+[public]
+id = "validate_empty_three_device_cell"
+version = 1
+world = "unified"
+brief = "Synthetic empty-carrier three-device validation workcell (zero liquids, zero real hardware)."
+layout = "layout.toml"
+clock = "integrated"
+lineage = "internal"
+max_batches = 500
+shaker_empty_custody = true
+
+[public.environment]
+temperature_c = 25.0
+relative_humidity = 0.50
+
+[public.budget]
+actions = 2000
+moves = 1000
+time_s = 36000.0
+
+[public.carriers."plate-1"]
+format = "microplate_96"
+slot = "bench.plate_1"
+label = "Empty Unsealed 96-well Plate 1"
+sealed = false
+
+[public.carriers."plate-2"]
+format = "microplate_96"
+slot = "bench.plate_2"
+label = "Empty Sealed 96-well Plate 2"
+sealed = true
+
+[public.carriers."vial-1"]
+format = "stability_vial"
+slot = "bench.vial_1"
+label = "Empty 20 mL Vial 1"
+sealed = true
+
+[hidden]
+seed = 20261226
+
+[hidden.stations.reader]
+gain = 1.0
+stray_light = 0.0
+hidden_meta = { canary = "VALIDATE_HIDDEN_CANARY_READER_901" }
+
+[hidden.stations.kbf]
+environment = { temperature_c = 25.0, relative_humidity = 0.50 }
+hidden_meta = { canary = "VALIDATE_HIDDEN_CANARY_KBF_902" }
+
+[hidden.stations.shaker]
+hidden_meta = { canary = "VALIDATE_HIDDEN_CANARY_SHAKER_903" }
+'''

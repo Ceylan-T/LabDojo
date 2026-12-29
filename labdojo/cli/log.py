@@ -178,14 +178,24 @@ class ActionLog:
         """Return the evaluator-only configuration and fingerprint inputs."""
         return deepcopy(self._input_manifest)
 
-    def evaluator_jsonl(self) -> str:
-        """返回评估方日志，末条记录也以换行结束。"""
+    def evaluator_jsonl(self, *, names=None) -> str:
+        """Render public fields in v5 without changing the native replay evidence."""
         self._require_complete_release()
-        return "".join(f"{canonical_json(self._by_seq[seq])}\n" for seq in sorted(self._by_seq))
+
+        def render(row):
+            if names is None or row["record_type"] not in _PUBLIC_FIELDS:
+                return row
+            from labdojo.labworld.named_fields import project
+
+            fields = _PUBLIC_FIELDS[row["record_type"]]
+            public = {key: row[key] for key in fields if key in row}
+            return {**row, **project(public, names)}
+
+        return "".join(f"{canonical_json(render(self._by_seq[seq]))}\n" for seq in sorted(self._by_seq))
 
     def public_entries(self, *, last: int | None = None, exclude_seq: int | None = None) -> list[dict]:
         """按序号返回可公开的请求和回执，筛选后再取末尾。"""
-        from .fingerprint import cli_public_evaluation_version
+        from .fingerprint import cli_public_evaluation_version, material_evaluation_version
 
         if last is not None and (type(last) is not int or last < 0):
             raise ValueError("last must be a nonnegative integer")
@@ -200,7 +210,9 @@ class ActionLog:
             records = records[-last:]
         if not records:
             return []
-        public_version = cli_public_evaluation_version()
+        public_version = (material_evaluation_version(public_only=True)
+                          if (self._input_manifest or {}).get("material_version") == 2
+                          else cli_public_evaluation_version())
         log_requests = {record["seq"] for record in self._records if record["record_type"] == "request"
                         and record["command"] == "log"}
         batch_requests = {record["seq"] for record in self._records if record["record_type"] == "request"

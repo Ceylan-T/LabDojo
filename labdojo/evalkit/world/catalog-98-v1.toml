@@ -1,0 +1,108 @@
+schema_version = 1
+id = "catalog-98-v1"
+
+[devices]
+liquid_handler = { asset = "liquid_handler" }
+plate_shaker = { asset = "plate_shaker" }
+incubated_shaker = { asset = "incubated_shaker" }
+plate_incubator = { asset = "plate_incubator" }
+centrifuge = { asset = "centrifuge" }
+plate_sealer = { asset = "plate_sealer" }
+plate_peeler = { asset = "plate_peeler" }
+rgb_imager = { asset = "rgb_imager" }
+cell_imager = { asset = "cell_imager" }
+absorbance_reader = { asset = "absorbance_reader" }
+plate_mover = { asset = "plate_mover" }
+arx_x5 = { asset = "arx_x5" }
+qpcr_cycler = { asset = "qpcr_cycler" }
+microvolume_uv = { asset = "microvolume_uv" }
+plate_washer = { asset = "plate_washer" }
+protein_sec = { asset = "protein_sec" }
+protein_bli = { asset = "protein_bli" }
+protein_nanodsf = { asset = "protein_nanodsf" }
+agilent_hplc1260 = { asset = "agilent_hplc1260" }
+thermo_orbitrapexploris = { asset = "thermo_orbitrapexploris" }
+agilent_1290infinity = { asset = "agilent_1290infinity" }
+sciex_pa800 = { asset = "sciex_pa800" }
+agilent_gc8890b = { asset = "agilent_gc8890b" }
+agilent_hs8697 = { asset = "agilent_hs8697" }
+thermo_dionexintegrion = { asset = "thermo_dionexintegrion" }
+agilent_1260sfc = { asset = "agilent_1260sfc" }
+shimadzu_icpms2030 = { asset = "shimadzu_icpms2030" }
+elementar_varioel = { asset = "elementar_varioel" }
+shimadzu_tocl = { asset = "shimadzu_tocl" }
+biotage_extrahera = { asset = "biotage_extrahera" }
+cytiva_biacoret200 = { asset = "cytiva_biacoret200" }
+ta_dsc2500 = { asset = "ta_dsc2500" }
+malvern_peaqitc_automated = { asset = "malvern_peaqitc_automated" }
+wyatt_dynapro_pr3 = { asset = "wyatt_dynapro_pr3" }
+unchained_uncle = { asset = "unchained_uncle" }
+proteinsimple_maurice = { asset = "proteinsimple_maurice" }
+bd_facsariaiii = { asset = "bd_facsariaiii" }
+cedex_hires = { asset = "cedex_hires" }
+kingfisher_flex = { asset = "kingfisher_flex" }
+nephelostar_plus = { asset = "nephelostar_plus" }
+powder_dosing_station = { asset = "powder_dosing_station" }
+tube_decapper = { asset = "tube_decapper" }
+vacuum_concentrator = { asset = "vacuum_concentrator" }
+acoustic_dispenser = { asset = "acoustic_dispenser" }
+reagent_dispenser = { asset = "reagent_dispenser" }
+mermade_192e = { asset = "mermade_192e" }
+agilent_5400 = { asset = "agilent_5400" }
+qubit_flex = { asset = "qubit_flex" }
+seqstudio = { asset = "seqstudio" }
+gridion_mk1 = { asset = "gridion_mk1" }
+liconic_stx44_dc2sa = { asset = "liconic_stx44_dc2sa" }
+liconic_stx44_dfsa = { asset = "liconic_stx44_dfsa" }
+metrohm_omnis = { asset = "metrohm_omnis" }
+metrohm_899 = { asset = "metrohm_899" }
+mt_mp70 = { asset = "mt_mp70" }
+ta_tga5500 = { asset = "ta_tga5500" }
+sms_dvs = { asset = "sms_dvs" }
+rigaku_xrd = { asset = "rigaku_xrd" }
+buchi_lyo = { asset = "buchi_lyo" }
+binder_kbf = { asset = "binder_kbf" }
+ignite = { asset = "ignite" }
+liquid_handler_8ch = { asset = "liquid_handler_8ch" }
+liquid_handler_96 = { asset = "liquid_handler_96" }
+unchained_sunscreen = { asset = "unchained_sunscreen" }
+unchained_lunatic = { asset = "unchained_lunatic" }
+unchained_stunner = { asset = "unchained_stunner" }
+unchained_aunty = { asset = "unchained_aunty" }
+malvern_peaqdsc_automated = { asset = "malvern_peaqdsc_automated" }
+hte_96well_reactor = { asset = "hte_96well_reactor" }
+hamilton_microlab_star = { asset = "hamilton_microlab_star" }
+unchained_big_tuna = { asset = "unchained_big_tuna" }
+spt_dragonfly_discovery = { asset = "spt_dragonfly_discovery" }
+spt_mosquito_hv = { asset = "spt_mosquito_hv" }
+carterra_lsa_lsaxt = { asset = "carterra_lsa_lsaxt" }
+revvity_labchip_gxii_touch = { asset = "revvity_labchip_gxii_touch" }
+telesis_bioxp_9600 = { asset = "telesis_bioxp_9600" }
+thermo_cytomat_incubator = { asset = "thermo_cytomat_incubator" }
+agilent_vspin_centrifuge = { asset = "agilent_vspin_centrifuge" }
+bionex_hig_centrifuge = { asset = "bionex_hig_centrifuge" }
+inheco_scila_odtc_thermoshake = { asset = "inheco_scila_odtc_thermoshake" }
+integra_viaflo_96 = { asset = "integra_viaflo_96" }
+waters_halo_aura_plus = { asset = "waters_halo_aura_plus" }
+beckman_biomek_i5_i7 = { asset = "beckman_biomek_i5_i7" }
+tecan_fluent_evo = { asset = "tecan_fluent_evo" }
+antonpaar_monowave400 = { asset = "antonpaar_monowave400" }
+syrris_asiadiscovery = { asset = "syrris_asiadiscovery" }
+radleys_mya4 = { asset = "radleys_mya4" }
+biotage_selekt = { asset = "biotage_selekt" }
+cem_libertyblue = { asset = "cem_libertyblue" }
+cytiva_oligosynt = { asset = "cytiva_oligosynt" }
+planar_motor_platform = { asset = "planar_motor_platform" }
+maglev_line = { asset = "maglev_line" }
+rail_arm = { asset = "rail_arm" }
+pf400_z750 = { asset = "pf400_z750" }
+pf400_z1160 = { asset = "pf400_z1160" }
+pf400_ext_z1160 = { asset = "pf400_ext_z1160" }
+plate_hotel = { asset = "plate_hotel" }
+ufactory_xarm6 = { asset = "ufactory_xarm6" }
+
+[ports."bench.input"]
+accepts = ["microplate_96"]
+
+[ports."bench.archive"]
+accepts = ["microplate_96"]

@@ -645,9 +645,9 @@ BEAD_RELEASE = state.Operation("synthetic_bead_release", release, reads=ANALYTE_
 
 @_legacy_module
 def precipitate(well, fraction):
+    from .cell_bead_instruments import precipitating_amount
     d = _bindings()
-    excess = max(0.0, well.amount(d.COMPOUND) - d.SOLUBILITY * well.volume_ul)
-    amount = excess * fraction
+    amount = precipitating_amount(well, fraction)
     if not amount:
         return well
     well = d.state.with_amount(well, d.COMPOUND, well.amount(d.COMPOUND) - amount)

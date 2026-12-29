@@ -99,6 +99,17 @@ from labdojo.simulator.world_mya4_adapter import (
     MYA4_SUPPORTED_FORMATS,
     WorldMya4Adapter,
 )
+from labdojo.simulator.world_synthesis_material import (
+    LEDGER_CONSUMED_PREFIX as _LEDGER_CONSUMED_PREFIX,
+    LEDGER_PRODUCED_PREFIX as _LEDGER_PRODUCED_PREFIX,
+    LEDGER_TEMP_DELTA_C as _LEDGER_TEMP_DELTA_C,
+    capture_synthesis_job_snapshot,
+    committed_reaction_temperature_c,
+    integrate_bench_reaction_pieces,
+    record_synthesis_job_material_flows,
+    register_synthesis_hook_world,
+    set_reaction_temperature_c,
+)
 from labdojo.simulator.world_slots import SlotKey, TransferReceipt
 from labdojo.simulator.world_transactions import TransactionReceipt
 
@@ -354,14 +365,8 @@ def make_synthesis_carrier(
 
 
 def synthesis_carrier_temperature_c(carrier: Carrier, *, default: float | None = None) -> float | None:
-    """Read evaluator-side synthesis liquid temperature stored on ``carrier.hidden_meta``."""
-    raw = carrier.hidden_meta.get("reaction_temperature_c")
-    if raw is not None:
-        return float(raw)
-    w = carrier.plate.wells.get("A1")
-    if w is not None and w.temperature_c is not None:
-        return float(w.temperature_c)
-    return default
+    """Read evaluator-side synthesis liquid temperature (committed hook-ledger backed, strictly read-only)."""
+    return committed_reaction_temperature_c(carrier, default=default)
 
 
 # ------------------------------------------------------------------ ReactionClock ProcessHook
@@ -398,49 +403,42 @@ def _make_synthesis_reaction_apply(world: LabWorld | None = None):
         pieces: tuple[HookPiece, ...],
         ctx: HookContext,
     ) -> HookResult | None:
-        """Apply ``SynthesisCell.expose`` cooling and homogeneous reaction kinetics across active pieces."""
+        """Apply ``SynthesisCell.expose`` cooling and homogeneous reaction kinetics across active pieces.
+
+        Strictly pure with respect to carrier metadata so read-only ``clock.view()`` /
+        ``conservation_report()`` queries never mutate subsequent temperature or kinetics.
+        """
         if not pieces or not is_synthesis_reaction_well(well):
             return None
 
         before_a = float(well.amount(SYNTH_A))
         before_ab = float(well.amount(SYNTH_AB))
         before_s = float(well.amount(SYNTH_S))
-        current = well
 
         carrier: Carrier | None = None
         if world is not None and world.has_carrier(ctx.plate_id):
             carrier = world.get_carrier(ctx.plate_id)
-            temperature = carrier.hidden_meta.get("reaction_temperature_c")
-            if temperature is not None:
-                temperature = float(temperature)
+            start_temperature = committed_reaction_temperature_c(
+                carrier, world=world, hook_id=ctx.hook_id, default=None
+            )
         else:
-            temperature = well.temperature_c
+            start_temperature = well.temperature_c
 
-        for piece in pieces:
-            if piece.duration_s <= 0.0 or piece.conditions.temperature_c is None:
-                continue
-            surroundings_c = float(piece.conditions.temperature_c)
-            start = surroundings_c if temperature is None else float(temperature)
-            n_steps = 1 if start == surroundings_c else max(1, ceil(piece.duration_s / 60.0))
-            h = piece.duration_s / n_steps
-            temp = start
-            for _ in range(n_steps):
-                after = surroundings_c + (temp - surroundings_c) * exp(-h / SYNTH_BENCH_TAU_S)
-                current = synth_react(current, h, (temp + after) / 2.0)
-                temp = after
-            if abs(temp - surroundings_c) < 1e-6:
-                temp = surroundings_c
-            temperature = temp
+        current, temperature, consumed, produced = integrate_bench_reaction_pieces(
+            well, pieces, start_temperature
+        )
 
-        if carrier is not None and temperature is not None:
-            carrier._hidden_meta["reaction_temperature_c"] = float(temperature)
+        temp_delta = 0.0
+        if carrier is not None:
+            if start_temperature is not None and temperature is not None:
+                temp_delta = float(temperature) - float(start_temperature)
         elif temperature is not None and current.temperature_c != temperature:
             current = replace(current, temperature_c=temperature)
 
         da = float(current.amount(SYNTH_A)) - before_a
         dab = float(current.amount(SYNTH_AB)) - before_ab
         ds = float(current.amount(SYNTH_S)) - before_s
-        if current == well and da == 0.0 and dab == 0.0 and ds == 0.0:
+        if current == well and da == 0.0 and dab == 0.0 and ds == 0.0 and temp_delta == 0.0:
             return None
 
         ledger_deltas: dict[str, float] = {}
@@ -450,6 +448,13 @@ def _make_synthesis_reaction_apply(world: LabWorld | None = None):
             ledger_deltas[LEDGER_AB_DELTA_NMOL] = dab
         if ds != 0.0:
             ledger_deltas[LEDGER_S_DELTA_NMOL] = ds
+        if temp_delta != 0.0:
+            ledger_deltas[_LEDGER_TEMP_DELTA_C] = temp_delta
+        for name, amt in consumed.items():
+            ledger_deltas[f"{_LEDGER_CONSUMED_PREFIX}{name}"] = amt
+        for name, amt in produced.items():
+            ledger_deltas[f"{_LEDGER_PRODUCED_PREFIX}{name}"] = amt
+
         return HookResult(well=current, ledger=ledger_deltas)
 
     return _apply_synthesis_bench_reaction
@@ -489,11 +494,13 @@ def register_synthesis_reaction_hook(
 ) -> ProcessHook:
     """Register the ``ReactionClock`` ``ProcessHook`` on a ``UnifiedLabClock`` or ``LabWorld``."""
     clock = _resolve_clock(clock_or_world)
+    world_ref = clock_or_world if isinstance(clock_or_world, LabWorld) else None
+    if world_ref is not None:
+        register_synthesis_hook_world(world_ref, hook_id)
     if exist_ok:
         for existing in clock.hooks():
             if existing.hook_id == hook_id:
                 return existing
-    world_ref = clock_or_world if isinstance(clock_or_world, LabWorld) else None
     hook = build_synthesis_reaction_hook(world=world_ref, hook_id=hook_id, priority=priority)
     return clock.register_hook(hook, exist_ok=exist_ok)
 
@@ -561,7 +568,7 @@ def aliquot_synthesis_product(
     src_solvent = src_carrier.public_meta.get("solvent")
     pub_meta = {"solvent": deepcopy(src_solvent)} if isinstance(src_solvent, Mapping) and src_solvent else None
 
-    return world.aliquot(
+    receipt = world.aliquot(
         src_id,
         src_carrier.format_spec.single_well_name,
         volume_ul,
@@ -577,6 +584,7 @@ def aliquot_synthesis_product(
         duration_s=duration_s,
         params=tx_params,
     )
+    return receipt
 
 
 def transfer_synthesis_product(
@@ -616,7 +624,7 @@ def transfer_synthesis_product(
 
     tx_params = dict(params) if params is not None else {}
     tx_params.setdefault("origin_role", "synthesis_product")
-    return world.transfer_liquid(
+    receipt = world.transfer_liquid(
         src_id,
         src_carrier.format_spec.single_well_name,
         dst_id,
@@ -627,6 +635,7 @@ def transfer_synthesis_product(
         label=label,
         params=tx_params,
     )
+    return receipt
 
 
 # ------------------------------------------------------------------ live carrier-backed SynthesisCell bridge
@@ -682,16 +691,13 @@ class _CarrierBackedContainer:
     @property
     def temperature_c(self) -> float | None:
         carrier = self._world.get_carrier(self._carrier_id)
-        t = carrier._hidden_meta.get("reaction_temperature_c")
+        t = committed_reaction_temperature_c(carrier, world=self._world, default=None)
         return self._ambient_c if t is None else float(t)
 
     @temperature_c.setter
     def temperature_c(self, value: float | None) -> None:
         carrier = self._world.get_carrier(self._carrier_id)
-        if value is None:
-            carrier._hidden_meta.pop("reaction_temperature_c", None)
-        else:
-            carrier._hidden_meta["reaction_temperature_c"] = float(value)
+        set_reaction_temperature_c(carrier, value, world=self._world)
 
     @property
     def solvent(self) -> dict[str, float]:
@@ -789,6 +795,13 @@ class _WorldSynthesisCellBridge:
         if not self._adapter.attached:
             return
         w = self.world
+        if w.material_version >= 2:
+            for cid in container_ids:
+                if w.has_carrier(cid):
+                    plate = w.get_carrier(cid).plate
+                    if plate.id in w.clock.tracked():
+                        w.clock.flush_plate(plate, ("A1",))
+            return
         for cid in container_ids:
             if w.has_carrier(cid):
                 plate = w.get_carrier(cid).plate
@@ -836,6 +849,21 @@ class _WorldSynthesisCellBridge:
         while self.world.has_carrier(cid):
             self._counter += 1
             cid = f"{self._adapter.device_id}:{fmt}-{self._counter}"
+        if self.world.material_version >= 2:
+            carrier = make_synthesis_carrier(
+                cid,
+                fmt,
+                volume_ul=0.0,
+                components=None,
+                solvent=solvent,
+                temperature_c=self.ambient_c if temperature_c is None else temperature_c,
+                label=label,
+                seal=seal,
+            )
+            comp_map = ss.components(dict(components)) if components else ss.EMPTY
+            staged_well = Well(float(volume_ul), 0.0, components=comp_map) if (volume_ul > 0.0 or comp_map) else None
+            self._adapter._staged_new_carriers[cid] = (carrier, staged_well)
+            return cid
         carrier = make_synthesis_carrier(
             cid,
             fmt,
@@ -846,19 +874,25 @@ class _WorldSynthesisCellBridge:
             label=label,
             seal=seal,
         )
-        self._adapter._staged_new_carriers[cid] = carrier
+        self._adapter._staged_new_carriers[cid] = (carrier, None)
         return cid
 
     def place_new(self, device_id: str, position: Any, container_id: str) -> None:
         """Register a station-created output carrier directly onto ``LabWorld`` at ``(device_id, str(position))``."""
         slot_id = str(position)
-        carrier = self._adapter._staged_new_carriers.pop(container_id)
+        carrier, staged_well = self._adapter._staged_new_carriers.pop(container_id)
         # Allow seating station-produced outputs (collection tubes / fraction tubes) during settlement.
         self._adapter._allow_internal_place = True
         try:
             self.world.register_carrier(carrier, (self._adapter.device_id, slot_id))
         finally:
             self._adapter._allow_internal_place = False
+        if staged_well is not None:
+            if carrier.plate.id in self.world.clock.tracked():
+                with self.world.clock.settled(carrier.plate, ("A1",)):
+                    carrier.plate.wells["A1"] = staged_well
+            else:
+                carrier.plate.wells["A1"] = staged_well
         self._adapter._station.tray[position] = container_id
 
 
@@ -992,7 +1026,7 @@ class WorldSynthesisDeviceAdapter:
         }
         self._positions: dict[str, str | None] = {slot_id: None for slot_id in self._slot_ids}
         self._positions_view: Mapping[str, str | None] = MappingProxyType(self._positions)
-        self._staged_new_carriers: dict[str, Carrier] = {}
+        self._staged_new_carriers: dict[str, tuple[Carrier, Well | None]] = {}
         self._allow_internal_place: bool = False
 
         self._world: LabWorld | None = None
@@ -1230,12 +1264,13 @@ class WorldSynthesisDeviceAdapter:
     ) -> TransferReceipt:
         world = self._require_world()
         cid = _check_nonempty_str(carrier_id, name="carrier_id")
-        return world.move_carrier(
+        receipt = world.move_carrier(
             cid,
             (self._device_id, str(position)),
             transfer_id=transfer_id,
             expected_source=expected_source,
         )
+        return receipt
 
     def unload_vessel(
         self,
@@ -1255,13 +1290,14 @@ class WorldSynthesisDeviceAdapter:
                 f"{self._device_id}.{pos} is empty",
                 "specify an occupied synthesis position",
             )
-        return world.move_carrier(
+        receipt = world.move_carrier(
             carrier.id,
             target,
             target_slot,
             transfer_id=transfer_id,
             expected_source=source_key,
         )
+        return receipt
 
     def _resolve_source_carrier_id(self, source_carrier_or_slot: str) -> str:
         world = self._require_world()
@@ -1387,17 +1423,42 @@ class WorldSynthesisDeviceAdapter:
         args = deepcopy(dict(arguments or {}))
         self._sync_tray_from_world()
 
-        try:
-            merged_settings = dict(self._station.settings)
-            if settings:
-                merged_settings.update(dict(settings))
-            resolved_settings = self._station.resolve_settings(merged_settings)
-            inner_job_id = self._station.start(cmd, args, resolved_settings)
-        except dc.ValidationError as exc:
-            raise SynthesisFamilyAdapterError("InvalidParameter", str(exc)) from None
-        except (pc.StationError, dc.DefinedExecutionError, DeviceFault) as exc:
-            err_id = getattr(exc, "error_id", None) or (exc.payload().get("error_id") if hasattr(exc, "payload") else "CommandRejected")
-            raise SynthesisFamilyAdapterError(str(err_id), str(exc)) from None
+        if world.material_version >= 2:
+            clock_snap = world.clock.snapshot()
+            try:
+                for slot_id in self._slot_ids:
+                    cid = self._positions[slot_id]
+                    if cid is not None and world.has_carrier(cid):
+                        plate = world.get_carrier(cid).plate
+                        if plate.id in world.clock.tracked():
+                            world.clock.flush_plate(plate, ("A1",))
+                merged_settings = dict(self._station.settings)
+                if settings:
+                    merged_settings.update(dict(settings))
+                resolved_settings = self._station.resolve_settings(merged_settings)
+                inner_job_id = self._station.start(cmd, args, resolved_settings)
+            except dc.ValidationError as exc:
+                world.clock.restore(clock_snap)
+                raise SynthesisFamilyAdapterError("InvalidParameter", str(exc)) from None
+            except (pc.StationError, dc.DefinedExecutionError, DeviceFault) as exc:
+                world.clock.restore(clock_snap)
+                err_id = getattr(exc, "error_id", None) or (exc.payload().get("error_id") if hasattr(exc, "payload") else "CommandRejected")
+                raise SynthesisFamilyAdapterError(str(err_id), str(exc)) from None
+            except BaseException:
+                world.clock.restore(clock_snap)
+                raise
+        else:
+            try:
+                merged_settings = dict(self._station.settings)
+                if settings:
+                    merged_settings.update(dict(settings))
+                resolved_settings = self._station.resolve_settings(merged_settings)
+                inner_job_id = self._station.start(cmd, args, resolved_settings)
+            except dc.ValidationError as exc:
+                raise SynthesisFamilyAdapterError("InvalidParameter", str(exc)) from None
+            except (pc.StationError, dc.DefinedExecutionError, DeviceFault) as exc:
+                err_id = getattr(exc, "error_id", None) or (exc.payload().get("error_id") if hasattr(exc, "payload") else "CommandRejected")
+                raise SynthesisFamilyAdapterError(str(err_id), str(exc)) from None
 
         raw = self._station.jobs[inner_job_id]
         started_s = float(raw["started_s"])
@@ -1455,11 +1516,20 @@ class WorldSynthesisDeviceAdapter:
             return SettlementOutcome(status="completed")
         target_s = us_to_seconds(target_us)
         self._sync_tray_from_world()
+        world = self._require_world()
+        if world.material_version >= 2:
+            accounting_snap = capture_synthesis_job_snapshot(self)
+        else:
+            accounting_snap = None
         while True:
             ev = self._station.next_event(0.0, target_s)
             if ev is None or ev > target_s + 1e-9:
                 break
             self._station.on_event(ev)
+        if accounting_snap is not None:
+            record_synthesis_job_material_flows(
+                self, accounting_snap, world_job_id=ctx.world_job_id, command=ctx.command
+            )
 
         raw_job = deepcopy(self._station.jobs[ctx.inner_job_id])
         raw_job["job_id"] = ctx.world_job_id
@@ -1499,7 +1569,15 @@ class WorldSynthesisDeviceAdapter:
                 "pass the active job_id or omit it",
             )
         self._sync_tray_from_world()
+        if world.material_version >= 2:
+            accounting_snap = capture_synthesis_job_snapshot(self)
+        else:
+            accounting_snap = None
         self._station.cancel()
+        if accounting_snap is not None:
+            record_synthesis_job_material_flows(
+                self, accounting_snap, world_job_id=ctx.world_job_id, command=ctx.command
+            )
         raw_job = deepcopy(self._station.jobs[ctx.inner_job_id])
         raw_job["job_id"] = ctx.world_job_id
         raw_job["device_id"] = self._device_id

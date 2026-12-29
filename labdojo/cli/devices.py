@@ -299,7 +299,7 @@ def _move(session, device, values):
     return {"plate": pid, "port": cell.port_of(pid)}
 
 
-def _transfer_duration(session, dispenses):
+def transfer_duration(session, dispenses):
     # The kernel uses commanded knobs and a fixed tip-change duration. Evaluate
     # the same timing model on a reference sample with no true volume input.
     reference = (liquid_model.IDEAL if getattr(session, "staged_transfer", False)
@@ -313,6 +313,10 @@ def _transfer_duration(session, dispenses):
                                            event_key="cli_nominal_timing")
         elapsed += prediction.elapsed_s
     return elapsed
+
+
+# Existing command extensions import the original name.
+_transfer_duration = transfer_duration
 
 
 def _consume(generator):
@@ -338,7 +342,7 @@ def _transfer(session, device, values):
     tips = int(values["tip"] == "new")
     inventory = count if "stock" in dispenses[0][0] else 0
     session.require_budget({"tips": tips, "inventory": inventory})
-    session.require_kernel_duration(_transfer_duration(session, dispenses))
+    session.require_kernel_duration(transfer_duration(session, dispenses))
     # Actions count admitted attempts. Nominal stock and physical tips count effects
     # that actually reached the kernel ledgers.
     session.charge(attempt)

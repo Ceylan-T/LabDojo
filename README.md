@@ -15,7 +15,7 @@
   <a href="https://labdojo.ziran.science/replays.html"><img src="https://img.shields.io/badge/3D_Replays-Interactive_Demo-0d7a6d?style=flat-square" alt="Interactive Replays"></a>
   <a href="https://labdojo.ziran.science/docs/"><img src="https://img.shields.io/badge/Docs-EN_%2F_%E4%B8%AD%E6%96%87-334155?style=flat-square" alt="Documentation"></a>
   <img src="https://img.shields.io/badge/Technical_Report-Coming_Soon-b45309?style=flat-square" alt="Technical Report Coming Soon">
-  <a href="#quick-start"><img src="https://img.shields.io/badge/Code-v0.3.0_Research_Preview-2658b8?style=flat-square" alt="Code v0.3.0 Research Preview"></a>
+  <a href="#quick-start"><img src="https://img.shields.io/badge/Code-v0.4.0_Research_Preview-2658b8?style=flat-square" alt="Code v0.4.0 Research Preview"></a>
 </p>
 
 [![LabDojo instrument wall with individual instruments, robotic workcells and automated lines](assets/screenshots/instrument-wall.png)](https://labdojo.ziran.science/)
@@ -26,6 +26,7 @@ The Foundry One sequence shows a scripted orchestration prototype. The microscop
 
 ## News
 
+- **[Dec. 29, 2026]** · **[LabDojo v0.4.0 Research Preview](https://github.com/LabDojo/LabDojo/releases/tag/v0.4.0)** introduces [LabDojo Validate](#validate-a-scheduler) to compare schedulers under the same simulated faults. The CLI now keeps [LabWorld sessions](#run-a-local-labworld-session) across commands. Reuse [one task](labdojo/evalkit/README.md#world-task) for evaluation, Harbor export, training rollouts, and verified demonstrations.
 - **[Dec. 25, 2026]** · **LabDojo v0.3.0 Research Preview** introduces [LabDojo Data](https://labdojo.ziran.science/docs/guides/train/#demonstrations-and-splits-with-labdojo-data) and [LabDojo Train](#train-a-route-policy). Generate and verify agent demonstrations, and train agents with supervised fine-tuning (SFT) and reinforcement learning (RL) using [TRL or verl](https://labdojo.ziran.science/docs/guides/train/).
 - **[Dec. 22, 2026]** · Released **LabDojo Eval** in v0.2.0. [Build and run custom wet lab evaluations](#evaluate-an-agent) for AI agents with shared resource budgets, reproducible scoring, and Harbor integration.
 - **[Dec. 22, 2026]** · Released the first preview of **LabDojo Calibrate**. Fit plate reader timing to your own logs or [try the offline demo](#calibrate-a-reader-timer) with synthetic data.
@@ -68,11 +69,34 @@ labdojo workcell > run.json
 labdojo panel
 ```
 
-The example saves simulated readings to `run.json`. Open the [3D panel](http://127.0.0.1:8765/) in English or Chinese to explore the instruments and nine replays. Two examples run locally and seven recordings from the website are included for offline playback. Press `Ctrl+C` to stop the panel.
+The example saves simulated readings to `run.json`. Open the [3D panel](http://127.0.0.1:8765/) in English or Chinese to explore the instruments and nine replays. Two examples run locally and seven recordings from the website are included for offline playback. In Replay, import a local JSON or JSONL trajectory to inspect the commands, receipts and transport steps in your browser. Press `Ctrl+C` to stop the panel.
 
 `labdojo check` verifies the local installation and examples. It does not measure agreement with real instruments. The official benchmark and hidden evaluation tasks are outside this preview.
 
+### Run a local LabWorld session
+
+Start a fresh lab and run each command separately. The session keeps the same clock, devices and plate positions until you stop it. If a host has already assigned you a lab, use that connection and skip `start` and `stop`.
+
+```sh
+labdojo start
+labdojo list --action read_absorbance
+labdojo lab path --carrier P1 --to clariostar_2
+labdojo transfer P1 --to clariostar_2
+labdojo stop
+```
+
+The default layout uses 97 of the 98 catalog models across 182 instances, including 90 station arms. `P1` identifies a plate. `clariostar_2` is the second reader of that model. The route preview leaves the plate in place. On arrival the arm moves it from the docked carrier to `clariostar_2.tray`.
+
+For parallel work, use `labdojo start --session demo`, `labdojo --session demo list` and `labdojo stop --session demo`. Only stop sessions you created. See the [agent skill](skills/labdojo/SKILL.md) and [reader walkthrough](skills/labdojo/references/reader.md).
+
 ### Evaluate an agent
+
+To create a LabWorld task, edit `task.toml` and the two prompts. Reuse the same directory for local replay, Harbor export, training rollouts and demonstration data. See the [task guide](labdojo/evalkit/README.md#world-task) for supported goals and commands.
+
+```sh
+labdojo eval init screen-task --goal screen --lang en
+labdojo eval check screen-task --seed 11 --lang en
+```
 
 Use **LabDojo Eval** to create an editable task, run a reference policy and verify the result by replaying the run from its initial state. The standalone runner works without Docker or a model account.
 
@@ -82,7 +106,18 @@ labdojo eval run scale --out scale-run --seed 11
 labdojo eval verify scale-run
 ```
 
-Try `colorimeter` for an optical reading, `queue` for a scheduling decision or `reader` for the timing comparison below. You can edit the instructions, actions, budget and grading function in each task. The [author guide](labdojo/evalkit/README.md) ([Chinese edition](labdojo/evalkit/README.zh.md)) covers agent commands, shared budgets, Harbor export and reporting. These examples use Evaluation Protocol v0.1.
+Try `colorimeter` for an optical reading, `queue` for a scheduling decision or `reader` for the timing comparison below. You can edit these four templates. The registered `labworld-transfer` example runs an empty plate through LabWorld and checks its final position. Its files are pinned for replay. The [author guide](labdojo/evalkit/README.md) ([Chinese edition](labdojo/evalkit/README.zh.md)) covers agent commands, shared budgets, Harbor export and reporting. These examples use Evaluation Protocol v0.1.
+
+### Validate a scheduler
+
+**LabDojo Validate** compares how two schedulers respond to the same events in a virtual workcell. Start with two runs of the same version. Open `comparison/summary.html` to inspect the results and replay the baseline offline.
+
+```sh
+labdojo validate compare --baseline scheduler_a --candidate scheduler_a --transport python --out comparison --html comparison/summary.html
+labdojo validate replay --record comparison/baseline
+```
+
+Try `scheduler_b` as the candidate with a fresh output directory and report path. This deliberately faulty example produces 8 regressions across 15 scenarios and exits with code 1. The examples use synthetic data and run without hardware.
 
 ### Train a route policy
 
@@ -94,6 +129,8 @@ labdojo train verify train-run
 ```
 
 This runs a random policy four times in each of four scenarios. `verified` counts trajectories that replay consistently. `passed` counts correct route choices. Change `random` to `reference` and choose a new output directory to collect demonstrations.
+
+Run `labdojo train collect --task labworld-transfer --seeds 11 --group-size 2 --out transfer-batch` to sample the same exercise. Keep the returned manifest digest. The [Eval guide](labdojo/evalkit/README.md#use-labworld-for-evaluation-and-training) shows how to export verified demonstrations from development batches with `labdojo data from-batch`.
 
 To build a supervised fine-tuning dataset, generate fresh demonstrations from four scripted policies. LabDojo replays each trajectory and filters out failed, redundant and duplicate examples. The default split reserves eight high-delay scenarios for evaluation.
 
@@ -215,6 +252,7 @@ Run `python -m labdojo check cli_guard cli_core_split preview` from the source t
 - [x] [LabDojo v0.1.0 Research Preview](#quick-start) with simulator source, CLI, Python API, and 3D panel
 - [x] [LabDojo v0.2.0](#evaluate-an-agent) with Eval and reader timing calibration
 - [x] [LabDojo v0.3.0](#train-a-route-policy) with verified demonstrations and native TRL and verl examples
+- [x] [LabDojo v0.4.0](#validate-a-scheduler) with scheduler validation, persistent LabWorld sessions, and local trajectory import
 
 ## License
 

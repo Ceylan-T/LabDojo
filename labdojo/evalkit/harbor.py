@@ -104,6 +104,7 @@ def runtime(directory):
             tar.addfile(entry, io.BytesIO(data))
             hashes[entry.name] = sha256(data).hexdigest()
     (directory / "runtime.json").write_text(canonical(hashes), encoding="utf-8")
+    return hashes
 
 
 def oracle(trial):

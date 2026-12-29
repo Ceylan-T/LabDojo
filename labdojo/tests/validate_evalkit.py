@@ -48,9 +48,13 @@ class Evaluation(unittest.TestCase):
     def test_installed_entry_and_exact_package(self):
         files = {"__init__", "task", "engine", "driver", "client", "server", "storage", "harbor", "cli"}
         expected = {f"{m}.py" for m in files} | {"README.md", "README.zh.md"}
-        entries = {"balance", "colorimeter", "queue", "reader"}
+        entries = {"balance", "colorimeter", "queue", "reader", "labworld-transfer"}
         expected |= {f"examples/{name}/{file}" for name in entries for file in
                      ("task.py", "task.toml", "instruction.md", "instruction.zh.md")}
+        expected |= {f"world/{m}.py" for m in (
+            "__init__", "audit", "cli", "client", "harbor", "reference", "runtime", "server",
+            "spec", "swatches", "trial",
+        )} | {"world/dual-reader-v1.toml", "world/catalog-98-v1.toml"}
         actual = {p.relative_to(ROOT).as_posix() for p in ROOT.rglob("*")
                   if p.is_file() and "__pycache__" not in p.parts}
         self.assertEqual(actual, expected)
@@ -85,6 +89,72 @@ class Evaluation(unittest.TestCase):
             run.request({"op": "submit", "id": "blind", "answer": correct})
             self.assertFalse(run.grade()["strict_pass"])
             self.assertEqual(run.grade()["score"], 0)
+
+    def test_labworld_requires_the_registered_package_before_execution(self):
+        folder = self.root / "world"
+        init(folder, "labworld-transfer")
+        original = read_files(folder)
+        self.assertTrue(Task.load(original).native_world)
+        for name in original:
+            changed = {**original, name: original[name] + "\n"}
+            if name == "task.py":
+                changed[name] = "raise AssertionError('unregistered code ran')\n"
+            path = folder / name
+            path.write_bytes(changed[name].encode())
+            for trust in (None, folder):
+                with self.subTest(name=name, trust=trust), self.assertRaisesRegex(ValueError, "exact registered"):
+                    Task.load(changed, trust=trust)
+            path.write_bytes(original[name].encode())
+        with self.assertRaisesRegex(ValueError, "trust-task"):
+            Task.load({**original, "task.toml": original["task.toml"].replace("labworld-transfer", "other")})
+
+    def test_native_transfer_resume_and_replay(self):
+        task = self.root / "world"
+        self.invoke("init", task, "--example", "labworld-transfer")
+        initial = self.invoke("open", task, "--out", self.run_dir, "--seed", 11)
+        self.assertTrue({"identity", "world", "state", "carrier_ports", "files"}.isdisjoint(initial))
+        target = {"carrier": "P1", "to": "clariostar_2.tray"}
+        args = ("--run", self.run_dir)
+        self.invoke("act", canonical({"command": "path", **target}), *args)
+        move = ("act", canonical({"command": "transfer", **target}), "--id", "move", *args)
+        receipt = self.invoke(*move)
+        self.assertEqual(self.invoke(*move), receipt)
+        cost = receipt["event"]["cost"]
+        self.assertEqual((cost["actions"], cost["moves"], cost["time_s"]), (6, 6, 10.25))
+        self.assertEqual(len(self.invoke("resume", *args)["events"]), 2)
+        self.invoke("submit", canonical(target), *args)
+        result = self.invoke("verify", self.run_dir)
+        self.assertTrue(result["strict_pass"])
+        record = parse((self.run_dir / "record.json").read_bytes())
+        record["identity"]["world"]["layout_sha256"] = "0" * 64
+        del record["sha256"]
+        record["sha256"] = digest(record)
+        with self.assertRaisesRegex(ValueError, "task or protocol version mismatch"):
+            Trial.replay(record)
+
+    def test_native_transfer_requires_arrival_and_discards_late_move(self):
+        task = example("labworld-transfer")
+        preview = Trial(task, seed=11)
+        self.addCleanup(preview.close)
+        preview.request(driver.request(driver.reference(preview), "route"))
+        preview.request({"op": "submit", "id": "guess", "answer": task.parameters})
+        self.assertFalse(preview.grade()["strict_pass"])
+        move = {"op": "act", "id": "move", "action": {"command": "transfer", **task.parameters}}
+        limited = Trial(task, seed=11, overrides={"moves": 5})
+        self.addCleanup(limited.close)
+        before = digest(limited.state)
+        self.assertEqual(limited.request(move)["error"], "budget")
+        self.assertEqual((digest(limited.state), sum(limited.used.values())), (before, 0))
+        late = Trial(task, seed=11, overrides={"wall_s": 1}, started_ms=0)
+        self.addCleanup(late.close)
+        with patch("labdojo.evalkit.engine.now_ms", side_effect=[0, 1000]):
+            receipt = late.request(move)
+        self.assertEqual(receipt["resource"], "wall_s")
+        self.assertEqual(late.state["carrier_ports"]["P1"], ["bench", "start"])
+        self.assertEqual((late.events, sum(late.used.values())), ([], 0))
+        replayed = Trial.replay(late.record())
+        self.addCleanup(replayed.close)
+        self.assertEqual(replayed.record(), late.record())
 
     def test_stage_retry_resume_and_seal(self):
         trial = self.run_dir
@@ -629,7 +699,7 @@ def compare_harbor():
     from labdojo.evalkit.harbor import export
     parser = argparse.ArgumentParser(description=compare_harbor.__doc__)
     parser.add_argument("--harbor", required=True, help="Harbor executable")
-    parser.add_argument("--example", choices=["balance", "colorimeter", "queue", "reader"], default="queue")
+    parser.add_argument("--example", choices=["balance", "colorimeter", "queue", "reader", "labworld-transfer"], default="queue")
     parser.add_argument("--profile", type=Path)
     parser.add_argument("--limit", action="append", default=[], metavar="RESOURCE=INTEGER")
     parser.add_argument("--expect-budget-rejection", action="store_true")

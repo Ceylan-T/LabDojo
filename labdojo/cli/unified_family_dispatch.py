@@ -18,6 +18,7 @@ from labdojo.simulator.lab_world import DeviceFault, LabWorld, SlotError
 
 from .errors import UnsupportedAction
 from . import unified_family_registry as _reg
+from . import unified_material as _um
 from .units import to_microseconds, to_seconds
 
 
@@ -29,7 +30,7 @@ def _parse_num(raw: Any, name: str, *, minimum: float | None = None) -> float:
         raise ValidationError(name, f"{name} must be a finite number", f"pass a numeric --{name.replace('_', '-')}")
     try:
         val = float(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise ValidationError(name, f"{name} must be a finite number", f"pass a numeric --{name.replace('_', '-')}") from None
     if not isfinite(val) or (minimum is not None and val < minimum):
         raise ValidationError(name, f"{name} is out of range ({val!r})", f"pass a number >= {minimum}")
@@ -233,6 +234,9 @@ def _record_family_job(session: Any, device_id: str, adapter: Any, started: Mapp
 
 
 def _sync_settled_family_jobs(session: Any) -> None:
+    # V2 reads status directly from the scheduler. Only result may fetch device data.
+    if session.unified_session.world.material_version == 2:
+        return
     jobs = getattr(session, "unified_family_jobs", None)
     if not jobs:
         return
@@ -257,10 +261,35 @@ def execute_live_full_family_device_call(
     """Execute a live CLI/MCP ``call <device> <action>`` on any Wave U2 full-family adapter."""
     us = session.unified_session
     asset = us.device_capabilities[target].asset
-    session.require_budget({"actions": 1})
-    session.charge({"actions": 1})
+    material = us.world.material_version == 2
+    costs = _um.costs(asset, action) if material else {"actions": 1}
+    session.require_budget(costs)
+    if not material:
+        session.charge(costs)
 
     try:
+        if material and (asset in _um.specialized.ASSETS or _um.generic_station(asset)):
+            if asset in _um.specialized.ASSETS:
+                result = _um.specialized.invoke(adapter, asset, action, values)
+            elif action == "start_operation":
+                kw = _um.station.operation_kwargs(asset, values)
+                result = adapter.start_operation(**kw)
+            elif action in ("open_access", "close_access", "recover", "zero_balance"):
+                result = getattr(adapter, action)()
+            else:
+                raise UnsupportedAction("Unsupported station action", f"use describe {target}")
+            session.charge(costs)
+            if isinstance(result, Mapping) and result.get("job_id"):
+                return _record_family_job(session, target, adapter, result, action)
+            return _reg.sanitize_public_payload({"device": target, "action": action, "result": result})
+        # Only a successful R1 operation or gate change spends the action.
+        exchange = material and "load_plate" in _um.metered.action_routes(us.transport.get(target))
+        if exchange and action in ("open_access", "close_access"):
+            result = getattr(adapter, action)()
+            session.charge(costs)
+            return _reg.sanitize_public_payload({"device": target, "action": action, "result": result})
+        if material and not (exchange and action == "start_operation"):
+            session.charge(costs)
         if action == "recover":
             res = adapter.recover(values["slot"]) if (asset == "gridion_mk1" and "slot" in values) else adapter.recover()
             return _reg.sanitize_public_payload({"device": target, "action": "recover", "state": getattr(adapter, "state", "idle"), "detail": res})
@@ -360,17 +389,17 @@ def execute_live_full_family_device_call(
             return _reg.sanitize_public_payload({"device": target, "action": action, "result": started})
 
         if action == "start_operation":
-            op_args = dict(values.get("arguments") or {})
-            if "operation" in values:
-                op_args["operation"] = values["operation"]
-            started = adapter.start_operation(**op_args)
+            started = adapter.start_operation(**_operation_args(values))
+            if exchange:
+                session.charge(costs)
             if isinstance(started, Mapping) and ("job_id" in started or "job" in started):
                 return _record_family_job(session, target, adapter, started, action)
             return _reg.sanitize_public_payload({"device": target, "action": action, "result": started})
     except (SlotError, DeviceFault) as exc:
         raise _reg.make_exec_err(exc.error_id, exc.message, exc.fix) from None
     except (TypeError, ValueError) as exc:
-        raise ValidationError("arguments", str(exc), f"check action arguments with describe {target} {action}") from None
+        message = "Invalid device arguments" if material else str(exc)
+        raise ValidationError("arguments", message, f"check action arguments with describe {target} {action}") from None
 
     raise UnsupportedAction(f"Unsupported action {action!r} on {target}", f"use describe {target}")
 
@@ -380,8 +409,18 @@ def family_job_status(session: Any, job_id: str | None) -> dict[str, Any] | None
     if job_id is not None:
         if job_id not in jobs:
             return None
-        _sync_settled_family_jobs(session)
         rec = jobs[job_id]
+        world = session.unified_session.world
+        if world.material_version == 2:
+            # Project the scheduler state. Never retrieve or deliver data on status.
+            scheduled = world.job(job_id)
+            view = {"job": job_id, "device": rec["device_id"], "action": rec["action"],
+                    "status": scheduled.status, "started_s": rec["started_s"],
+                    "expected_finish_s": rec["expected_finish_s"]}
+            if scheduled.settled_at_us is not None:
+                view["finished_s"] = to_seconds(scheduled.settled_at_us)
+            return view
+        _sync_settled_family_jobs(session)
         pub = rec.get("last_public") or {}
         return _reg.sanitize_public_payload({
             "job": job_id,
@@ -415,16 +454,24 @@ def family_job_wait(session: Any, args: Mapping[str, Any]) -> dict[str, Any] | N
         if job_id not in jobs:
             return None
         rec = jobs[job_id]
-        target_s = max(world.time_s, float(rec["expected_finish_s"]))
+        status = (world.job(job_id).status if world.material_version == 2
+                  else (rec.get("last_public") or {}).get("status", "running"))
+        terminal = world.material_version >= 2 and status not in ("running", "pending", "queued")
+        target_s = world.time_s if terminal else max(world.time_s, float(rec["expected_finish_s"]))
         max_lim = args.get("max", args.get("max_s"))
         if max_lim is not None:
             target_s = min(target_s, world.time_s + float(max_lim))
         target_us = max(world.time_us, to_microseconds(target_s))
         session.require_time_target(target_us)
-        session.require_budget({"actions": 1})
-        session.charge({"actions": 1})
+        cost = {"actions": session.pricing["wait_actions"] if world.material_version == 2 else 1}
+        session.require_budget(cost)
+        session.charge(cost)
         world.advance_to(to_seconds(target_us))
         session.sync_unified_time_us(world.time_us)
+        if world.material_version == 2:
+            status = world.job(job_id).status
+            return {"job": job_id, "device": rec["device_id"], "status": status,
+                    "time_s": world.time_s, "done": status != "running"}
         _sync_settled_family_jobs(session)
         pub = rec.get("last_public") or {}
         return _reg.sanitize_public_payload({
@@ -458,8 +505,12 @@ def family_job_cancel(session: Any, job_id: str) -> dict[str, Any] | None:
         return None
     rec = jobs[job_id]
     adapter = rec["adapter"]
-    session.require_budget({"actions": 1})
-    session.charge({"actions": 1})
+    world = session.unified_session.world
+    cost = {"actions": int(session.pricing["cancel_actions"]) if world.material_version == 2 else 1}
+    session.require_budget(cost)
+    session.charge(cost)
+    if world.material_version == 2 and (status := world.job(job_id).status) != "running":
+        raise _reg.make_exec_err("CommandRejected", f"Job {job_id} is already {status}", "only running jobs can be cancelled")
     try:
         if hasattr(adapter, "cancel_job"):
             res = adapter.cancel_job(job_id)
@@ -476,6 +527,9 @@ def dispatch_family_job_cmd(session: Any, cmd: str, args: Mapping[str, Any]) -> 
     if cmd == "status":
         return family_job_status(session, args.get("job"))
     if cmd == "wait":
+        # A duration wait covers all public job types and excludes host reservations.
+        if session.unified_session.world.material_version == 2 and "job" not in args:
+            return None
         return family_job_wait(session, args)
     if cmd == "cancel":
         return family_job_cancel(session, args["job"])
@@ -586,21 +640,74 @@ def dry_apply_family_world_call(
     raise UnsupportedAction(f"Unsupported dry-run world action {action!r}", "use describe world")
 
 
+def _operation_args(values):
+    args = dict(values.get("arguments") or {})
+    if "operation" in values:
+        args["operation"] = values["operation"]
+    return args
+
+
+def _project_exchange_job(proj, dev, args):
+    """Reserve the station in this preview without consulting hidden job outcomes."""
+    from labdojo.simulator.world_simready_r1_adapters import WorldInhecoScilaOdtcThermoshakeAdapter as Module
+    from .units import MAX_TIME_US
+
+    op = args.get("operation")
+    duration = args.get("duration_s")
+    if dev["asset"] == Module.ASSET_ID and "duration_s" not in args:
+        duration = Module.DEFAULT_SHAKE_SECONDS if op in ("start_shake", "shake") else Module.DEFAULT_CYCLE_SECONDS
+    # For jobs with no public duration keep the booking until a fresh snapshot.
+    deadline = None
+    if duration is not None:
+        if type(duration) not in (float, int) or not 0 < duration <= MAX_TIME_US / 1_000_000:
+            raise ValidationError("duration_s", "Invalid job duration", "check the operation duration")
+        ticks = to_microseconds(duration)
+        if ticks < 1 or proj.time_us + ticks > MAX_TIME_US:
+            raise ValidationError("duration_s", "Invalid job deadline", "check the operation duration")
+        deadline = to_seconds(proj.time_us + ticks)
+    dev["state"] = "running"
+    dev["public_state"].update(state="running", next_public_deadline_s=deadline)
+
+
 def dry_apply_full_family_device_call(proj: Any, target: str, action: str, values: Mapping[str, Any]) -> dict[str, Any]:
     """Pure public dry-run projection for a Wave U2 full-family device call."""
     dev = proj.state["devices"][target]
-    if action != "recover" and dev["state"] == "faulted":
+    exchange = "load_plate" in _um.metered.action_routes(dev.get("transport"))
+    starting = exchange and action == "start_operation"
+    args = _operation_args(values) if starting else {}
+    operation = args.get("operation")
+    lid = operation if dev["asset"] == "inheco_scila_odtc_thermoshake" else None
+    gate = exchange and (action in ("open_access", "close_access") or lid in ("open_odtc_lid", "close_odtc_lid"))
+    if action != "recover" and dev["state"] == "faulted" and not gate:
         raise _reg.make_exec_err("DeviceFaulted", f"{target} is faulted", f"call recover on {target}")
     if action == "recover" and dev["state"] != "faulted":
         raise _reg.make_exec_err("NotFaulted", f"{target} is not faulted", "recover only clears a faulted device")
-    proj.charge({"actions": 1})
+    if (gate or (starting and operation != "set_environment")) and (
+            dev["state"] == "running" or dev.get("active_job")):
+        raise _reg.make_exec_err("DeviceBusy", f"{target} is running", "wait until the device is idle")
+    proj.charge(_um.costs(dev["asset"], action) if proj.state.get("material_version") == 2 else {"actions": 1})
+    if starting and not gate and operation not in ("set_environment", "reload_consumables"):
+        _project_exchange_job(proj, dev, args)
+    if operation == "reload_consumables" and "transfer_batch" in dev["call_actions"]:
+        view = dev["public_state"]
+        remaining = view["consumable_remaining"]
+        capacity = remaining + view["consumables_used_total"] if remaining is not None else None
+        view.update(consumable_remaining=args.get("count") or capacity, consumables_used_total=0)
+    if gate:
+        if lid:
+            dev["public_state"]["odtc_lid_closed"] = lid == "close_odtc_lid"
+        for slot in proj.state["slots"].values():
+            if slot["owner"] == target:
+                if not lid:
+                    dev["public_state"][slot["access_field"]] = action == "open_access"
+                _um.metered.project_exchange_slot(dev, slot)
     if action == "recover":
         dev["state"] = "idle"
         return {"device": target, "action": "recover", "state": "idle"}
     if action in ("open_access", "close_access"):
         is_open = action == "open_access"
         for sv in proj.state["slots"].values():
-            if sv["owner"] == target:
+            if sv["owner"] == target and not exchange:
                 sv["access_open"] = is_open
         return {"device": target, "action": action, "access_open": is_open}
     if action == "set_parameters":

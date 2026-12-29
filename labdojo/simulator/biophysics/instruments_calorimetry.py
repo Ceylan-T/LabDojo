@@ -399,7 +399,8 @@ class DSC2500(Device):
     def _uses_position(self, position):
         return self._run is not None and position in self._run["positions"]
 
-    def _program(self, segments, start_c, t0):
+    @staticmethod
+    def _program(segments, start_c, t0):
         """Pieces (t_start, t_end, T_start, T_end, segment index, recorded) of one row's segments."""
         pieces, t, temp = [], t0, start_c
         for index, segment in enumerate(segments):
@@ -524,7 +525,18 @@ class DSC2500(Device):
         previous, row["previous"] = row["previous"], state
         if previous is None or k == 0:
             return
-        dt = t - previous[0]
+        program = sample_clock.air_temperature(self._cell["conditions"], t)
+        flow_mw = self.heat_flow(state, previous, program, self._rng.gauss, bow=row["bow"],
+                                 oxidative=row.get("oxidative"), non_hermetic=row.get("non_hermetic"))
+        index = piece[4]
+        segment = row["segments"].setdefault(index, {"segment": index + 1, "time_s": [], "temperature_c": [], "heat_flow_mw": []})
+        segment["time_s"].append(t)
+        segment["temperature_c"].append(program)
+        segment["heat_flow_mw"].append(flow_mw)
+
+    @staticmethod
+    def heat_flow(state, previous, program, noise, *, bow, oxidative=False, non_hermetic=False):
+        dt = state[0] - previous[0]
         cv = sample_state.VOLUMETRIC_HEAT_CAPACITY_J_ML_K * 1e-3  # J/(µL K)
         flow = 0.0
         for sign, now, before in ((1.0, state[1], previous[1]), (-1.0, state[2], previous[2])):
@@ -532,22 +544,16 @@ class DSC2500(Device):
             if volume and temp is not None and before[1] is not None:
                 flow += sign * cv * volume * (temp - before[1]) / dt
                 flow += sign * enthalpy * (unfolded - before[2]) / dt
-        program = sample_clock.air_temperature(self._cell["conditions"], t)
-        noise_sd = _p("dsc.noise_uw") * 1e-3 * (_p("dsc.unpurged_noise_multiplier") if row.get("oxidative") else 1.0)
+        noise_sd = _p("dsc.noise_uw") * 1e-3 * (_p("dsc.unpurged_noise_multiplier") if oxidative else 1.0)
         extra_mw = 0.0
-        if row.get("oxidative"):
+        if oxidative:
             extra_mw += _p("dsc.unpurged_baseline_offset_mw") * (1.0 + max(0.0, program - 25.0) / 100.0)
             if program >= _p("dsc.oxidation_onset_c"):
                 extra_mw -= _p("dsc.oxidation_peak_mw") * exp(
                     -0.5 * ((program - _p("dsc.oxidation_peak_c")) / _p("dsc.oxidation_sigma_c")) ** 2)
-        if row.get("non_hermetic") and program >= _p("dsc.nonhermetic_evap_onset_c") and state[1][0] > 0:
+        if non_hermetic and program >= _p("dsc.nonhermetic_evap_onset_c") and state[1][0] > 0:
             extra_mw += _p("dsc.nonhermetic_evap_mw") * exp(-0.5 * ((program - 102.0) / 4.0) ** 2)
-        flow_mw = flow * 1e3 + extra_mw + row["bow"] * 1e-3 * (program - 25.0) / 275.0 + self._rng.gauss(0.0, noise_sd)
-        index = piece[4]
-        segment = row["segments"].setdefault(index, {"segment": index + 1, "time_s": [], "temperature_c": [], "heat_flow_mw": []})
-        segment["time_s"].append(t)
-        segment["temperature_c"].append(program)
-        segment["heat_flow_mw"].append(flow_mw)
+        return flow * 1e3 + extra_mw + bow * 1e-3 * (program - 25.0) / 275.0 + noise(0.0, noise_sd)
 
     def _row_end(self):
         self._cell = None

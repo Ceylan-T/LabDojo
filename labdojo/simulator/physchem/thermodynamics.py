@@ -99,7 +99,7 @@ def _with(well, **amounts):
     return replace(well, components=sample_state.components(parts))
 
 
-def _climate(well, *, duration_s, temperature_c, relative_humidity, open_):
+def _climate(well, *, duration_s, temperature_c, relative_humidity, open_, material=None):
     if duration_s <= 0 or well.volume_ul > 0 or well.amount(ICE) > 0 or not _solid_masses(well):
         return well
     aw = water_activity(well)
@@ -110,12 +110,19 @@ def _climate(well, *, duration_s, temperature_c, relative_humidity, open_):
         if mass > 0:
             kept = mass * exp(-degradation_rate_per_s(name, temperature_c, aw) * duration_s)
             changes[name], lost = kept, lost + mass - kept
+            if material is not None:
+                material("out", "degradation", name, mass - kept)
     if lost:
         changes[DEGRADANT] = well.amount(DEGRADANT) + lost
+        if material is not None:
+            material("in", "degradation", DEGRADANT, lost)
     if open_:
         target = equilibrium_water(well, relative_humidity)
         water = well.amount(WATER)
         changes[WATER] = target + (water - target) * exp(-duration_s / sorption_tau_s(well))
+        if material is not None:
+            delta = changes[WATER] - water
+            material("in" if delta > 0 else "out", "vapour_exchange", WATER, abs(delta))
     return _with(well, **changes)
 
 
@@ -123,14 +130,14 @@ CLIMATE = sample_state.Operation("climate_exposure", _climate, reads=SOLIDS + (W
                                  changes=FORMS + (DEGRADANT, WATER))
 
 
-def climate_step(well, duration_s, temperature_c, relative_humidity, open_=True):
+def climate_step(well, duration_s, temperature_c, relative_humidity, open_=True, *, material=None):
     """Exposure of a solid sample for duration_s at constant air temperature and humidity.
 
     Water approaches the GAB equilibrium of the air with the sample's sorption time constant (open containers
     only); compound A converts to degradant C with the humidity-corrected Arrhenius rate at the water activity of
     the sample at the start of the interval. Solutions and frozen samples are not changed."""
     return CLIMATE.apply(well, duration_s=duration_s, temperature_c=temperature_c,
-                         relative_humidity=relative_humidity, open_=open_)
+                         relative_humidity=relative_humidity, open_=open_, material=material)
 
 
 def arrhenius_rate(process, temperature_c, shift_c=0.0):
@@ -139,7 +146,7 @@ def arrhenius_rate(process, temperature_c, shift_c=0.0):
     return props["rate_ref_per_s"] * exp(-props["ea_kj"] * 1e3 / R_GAS * (1 / t - 1 / (props["t_ref_c"] + 273.15)))
 
 
-def heat_step(well, duration_s, temperature_c, *, oxidising=False, flow_lag_s=0.0):
+def heat_step(well, duration_s, temperature_c, *, oxidising=False, flow_lag_s=0.0, material=None):
     """(well, evolved) after heating a solid for duration_s at temperature_c (TGA, KF oven, MP70).
 
     Sorbed water, lattice solvent and headspace water leave; compound A, B, C and the bulking agent decompose
@@ -167,13 +174,25 @@ def heat_step(well, duration_s, temperature_c, *, oxidising=False, flow_lag_s=0.
         kept = mass * survive(arrhenius_rate("decomposition", temperature_c,
                                              EXCIPIENT_DECOMP_SHIFT_C if name == EXCIPIENT else 0.0))
         changes[name] = kept
-        volatiles += (mass - kept) * VOLATILE_FRACTION
-        char += (mass - kept) * (1 - VOLATILE_FRACTION)
+        volatile = (mass - kept) * VOLATILE_FRACTION
+        residue = (mass - kept) * (1 - VOLATILE_FRACTION)
+        volatiles += volatile
+        char += residue
+        if material is not None:
+            material("out", "thermal_volatilisation", name, volatile)
+            material("out", "char_formation", name, residue)
+            material("in", "char_formation", CHAR, residue)
     evolved["decomposition_water"] = volatiles * WATER_IN_VOLATILES
     evolved["volatiles"] = volatiles * (1 - WATER_IN_VOLATILES)
     if oxidising and char > 0:
         burnt = char * (1 - survive(arrhenius_rate("char_oxidation", temperature_c)))
         evolved["char_burnt"], char = burnt, char - burnt
+        if material is not None:
+            material("out", "char_oxidation", CHAR, burnt)
+    if material is not None:
+        material("out", "water_release", WATER, well.amount(WATER) - water_kept)
+        material("out", "water_release", HEADSPACE, well.amount(HEADSPACE))
+        material("out", "solvent_release", SOLVENT, evolved["solvent"])
     changes.update({WATER: water_kept, SOLVENT: solvent_kept, CHAR: char, HEADSPACE: 0.0})
     return _with(well, **changes), evolved
 

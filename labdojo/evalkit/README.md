@@ -2,11 +2,54 @@
 
 [中文](README.zh.md) · Evaluation Protocol v0.1
 
-Write a task, run your own agent, then replay its trial to check the result. The four teaching examples demonstrate the evaluation process. They carry no official benchmark scores or evidence of agreement with physical instruments.
+Write a task, run your own agent, then replay its trial to check the result. The five teaching examples demonstrate the evaluation process. They carry no official benchmark scores or evidence of agreement with physical instruments.
 
 ## 1. Task and budget
 
-Use Python 3.11 or later. Install the supplied wheel or run `python -m pip install .` in the Research Preview directory containing `pyproject.toml`. Standalone evaluation requires only Python. Start in an empty working directory. Use a new output directory for each run.
+Use Python 3.11 or later. Run `python -m pip install .` in the Research Preview directory containing `pyproject.toml`. Standalone evaluation requires only Python. Start in an empty working directory. Use a new output directory for each run.
+
+<a id="world-task"></a>
+### Author a LabWorld task
+
+By default, `eval init` creates a declarative task. Edit `task.toml` to specify the objective, initial conditions, transport mode and budget. Write the prompts in `instruction.md` and `instruction.zh.md`. Choose `peak` to identify the highest reading, `screen` to apply a threshold or `swatches` for a virtual color task. LabWorld provides state transitions and scoring for each goal. The folder needs no Python executor. Version your changes and keep the original files for replay.
+
+```sh
+labdojo eval init screen-task --goal screen --lang en
+labdojo eval check screen-task --seed 11 --lang en
+```
+
+`check` runs the reference policy, replays its trial and tests rejection of a submission with missing evidence. Use the same directory to collect two independent development episodes. Keep the collection receipt and pin the batch with its digest. Only verified, passing conversations reach `screen-messages/samples.jsonl`. Reference episodes test the pipeline and do not measure model performance.
+
+```sh
+labdojo eval run screen-task --out screen-run --seed 11 --lang en
+labdojo eval verify screen-run --task screen-task
+labdojo train collect --world-task screen-task --seeds 11 --group-size 2 --lang en --out screen-batch > screen-collection.json
+PIN=$(python -c 'import json, sys; print(json.load(sys.stdin)["manifest_sha256"])' < screen-collection.json)
+labdojo train verify screen-batch --expected "$PIN"
+labdojo data from-batch screen-batch --expected "$PIN" --out screen-messages
+```
+
+Each worker attempt has a 300 second timeout for `--world-task` and a 30 second timeout otherwise. Use `--timeout-s` to adjust this deadline without changing the simulation budget or action limits.
+
+With Docker and Harbor installed, run the same reference policy in isolation. The final command takes a single trial directory. Use a fresh path and job name on each run.
+
+```sh
+labdojo eval export-harbor screen-task --out screen-harbor --seed 11 --lang en --agent oracle
+harbor run -p ./screen-harbor -a oracle -e docker --jobs-dir ./jobs --job-name screen-test
+labdojo eval verify-harbor ./jobs/screen-test/screen-harbor__*/ --task screen-task --agent oracle
+```
+
+`instruction.zh.md` is optional. For a task with only an English prompt, EvalKit and Train keep the same files and digest. Collect a fresh batch after editing either prompt.
+
+#### Bring your own Harbor terminal
+
+Export with `--agent terminal --model MODEL` to omit the reference solution. The model name labels the run. It does not start a model. The agent receives a shell from its host and can use `labdojo help` there. Skip `start`, `stop` and `--request-id`. Keep the export, credentials and verifier records on the host.
+
+This release provides the in-container CLI and evidence checks. The host supplies the model driver. To check an external driver with `verify-harbor` or `metrics`, specify `--agent terminal --model MODEL --terminal-adapter MODULE:CLASS NAME VERSION`. Pin the three identifiers from a trusted configuration before running the trial. They correspond to exactly one of Harbor's `agent.name` and `agent.import_path`, then `agent_info.name` and `agent_info.version`. The verifier never imports the module. Omitting the adapter selects the legacy identity.
+
+Write `agent/answer.txt` and one line per terminal event in `agent/terminal.jsonl` with one-based `seq`, unique `id`, `command`, `exit_code`, `stdout` and `stderr`. Supply `model`, `completed`, `commands`, `thread_sha`, `instruction_sha`, `transcript_sha`, `answer_sha` and `completed_ids_sha` in `agent_result.metadata`. Use SHA-256, trim the instruction, preserve newlines in transcript and answer text, and encode the ordered list of command IDs with EvalKit canonical JSON. See the [synthetic evidence test](../tests/validate_evalkit_world.py). These checks establish consistency. The host remains responsible for model provenance.
+
+### Use a Python task template
 
 ```sh
 labdojo eval list
@@ -24,10 +67,31 @@ The reference policy reads 100 mg and reports an offset of 0 mg. Expect `strict_
 | `colorimeter` | Estimate inert dye concentration using the LabDojo simulated plate reader | Obtain valid readings for all three wells and stay within 0.008 mM |
 | `reader` | Repeat two reads on the Calibrate dye workcell | Complete both jobs and report mean blank-corrected absorbance within 0.0001 OD |
 | `queue` | Route two empty carriers on a synthetic serial line | Inspect first, calibrate when needed, meet both deadlines and report actual completion times |
+| `labworld-transfer` | Move an empty plate in LabWorld | Deliver `P1` to `clariostar_2.tray` and report its actual location |
 
-The runner reads four files. `task.toml` defines `[task]`, `[budget]` and optional public `[parameters]`. Write the prompt in `instruction.md` and optionally provide `instruction.zh.md`. The host runs the logic and grader in `task.py`. Adjacent files stay out of the snapshot. Pick one submission type from `state`, `claim`, `diagnosis`, `prediction` and `method`. Authors define the answer format, evidence requirements and grading rules, including any held-out checks needed for a method.
+The Python template runner reads up to four files. `task.toml` defines `[task]`, `[budget]` and optional public `[parameters]`. Write the prompt in `instruction.md` and optionally provide `instruction.zh.md`. The host runs the logic and grader in `task.py`. Adjacent files stay out of the snapshot. Pick one submission type from `state`, `claim`, `diagnosis`, `prediction` and `method`. Authors define the answer format, evidence requirements and grading rules, including any held-out checks needed for a method.
 
 All stages share one state and one budget. Set three positive integers in `[budget]`. Use `actions` for accepted operations, `time_s` for simulated seconds and `wall_s` for real seconds since launch, including pauses. Add nonnegative integer counters such as `reads` and `tips`. Override limits at launch with repeated `--limit NAME=INTEGER` flags. The host checks all costs together. A rejected action leaves the state and counters unchanged and reveals no new observation. You can still try a cheaper action. The wall clock continues to run.
+
+### Use LabWorld for evaluation and training
+
+Run one evaluation and collect two training episodes. Each starts with a fresh empty plate and uses the same native transport and accounting rules. The example previews the route with `path`, then moves the plate with `transfer`. The host checks that the plate reached the tray and that the submission matches.
+
+```sh
+labdojo eval init transfer-task --example labworld-transfer
+labdojo eval run transfer-task --out transfer-run --seed 11 --lang en
+labdojo eval verify transfer-run
+labdojo train collect --task labworld-transfer --seeds 11 --group-size 2 --lang en --out transfer-batch > transfer-collection.json
+PIN=$(python -c 'import json, sys; print(json.load(sys.stdin)["manifest_sha256"])' < transfer-collection.json)
+labdojo train verify transfer-batch --expected "$PIN"
+labdojo data from-batch transfer-batch --expected "$PIN" --out transfer-messages
+```
+
+Expect `strict_pass=true` for evaluation and `verified=2`, `passed=2` for training. One transfer can consume several actions and moves. The host meters native receipts. All four files of this example must match the registered digest, even with `--trust-task`. For an editable task, start with a template such as `balance`.
+
+Save the collection receipt `transfer-collection.json` separately in a trusted location. Use the `manifest_sha256` from that receipt to pin the batch. A digest supplied inside an incoming archive cannot establish its origin. Keep the host records for replay on each export.
+
+`from-batch` requires a complete `dev` batch. It replays each episode, checks the public samples and writes only strict passes to `transfer-messages/samples.jsonl`. Expect `selected=2` here. Each row contains `messages` starting with the public task, followed by decisions and the receipts available before each subsequent decision. Grades and seeds stay with the host. For dispatch, try collecting with `--task dispatch --seeds 0 11 --policy fixed`. Export rejects the entire batch if it includes a high-delay validation case (at least 26 seconds of delay on either route).
 
 ### Use a calibration profile
 
@@ -51,7 +115,7 @@ The host freezes the configuration under `identity.profile` in `record.json`. Re
 
 ### Write a custom task
 
-Run `labdojo eval init my-scale`. To require two consistent measurements, replace `grade` in the new `task.py` with the function below. Change `if not view["events"]:` in `reference` to `if len(view["events"]) < 2:`. Update both instructions, the task ID and the version to describe the new evidence requirement.
+Run `labdojo eval init my-scale --example balance`. To require two consistent measurements, replace `grade` in the new `task.py` with the function below. Change `if not view["events"]:` in `reference` to `if len(view["events"]) < 2:`. Update both instructions, the task ID and the version to describe the new evidence requirement.
 
 ```python
 def grade(state, events, answer):

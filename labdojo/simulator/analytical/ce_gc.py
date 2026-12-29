@@ -8,7 +8,7 @@ from labdojo.simulator import lineage
 from labdojo.simulator import sample_state
 from labdojo.simulator.analytical.constants import INJECT, PROTEINS, REAGENTS, VOLATILES, _p
 from labdojo.simulator.analytical.runtime import (
-    AnalyticalDevice, DeviceFault, _round, integrate, lineage_label, linear_fit,
+    AnalyticalDevice, DeviceFault, _round, amounts_of, integrate, lineage_label, linear_fit,
     protein_absorptivity, rounded_peaks, take_aliquot, water_viscosity_pas,
 )
 
@@ -217,6 +217,8 @@ class PA800(AnalyticalDevice):
             if step["type"] == "rinse":
                 self._rinse(step, entry)
             elif step["type"] == "inject":  # the inlet is the sequence row's sample vial
+                if self._material_sink is not None:
+                    entry["_material_draw_before"] = vial.well
                 taken = self._inject(vial, step, entry)
                 injected = True
             elif step["type"] == "separate":
@@ -235,7 +237,11 @@ class PA800(AnalyticalDevice):
         pushed = min(volume, self.capillary_volume_ul())
         outlet.well = replace(outlet.well, volume_ul=outlet.well.volume_ul + volume,
                               components=sample_state.combine(outlet.well.components, moved))
-        self._lineage_rinse(inlet, outlet, before_inlet, before_outlet, step, entry)
+        event_seq = self._lineage_rinse(inlet, outlet, before_inlet, before_outlet, step, entry)
+        if self._material_sink is not None:
+            self._record_material("capillary_rinse", inlet.id, outlet.id, volume_ul=volume,
+                                  components=amounts_of(moved),
+                                  event_seqs=(event_seq,) if event_seq is not None else ())
         if volume >= self.capillary_volume_ul():
             self.capillary_fill = {"reagent": reagent, "volume_ul": self.capillary_volume_ul()}
         # Update public capillary label solely from nominal rinse parameters and inlet label.
@@ -270,10 +276,12 @@ class PA800(AnalyticalDevice):
         else:
             op = "transfer"
         made = log.new_node([node for node, _ in inputs], label=lineage_label(outlet.id))
-        log.record(op, instrument=self.id, time_s=time_s, inputs=inputs,
-                   outputs=[(made, (outlet.id, "A1"), outlet.well.volume_ul)], params=self._lineage_params(entry, step=step),
-                   loss_ul=sum(volume for _, volume in inputs) - outlet.well.volume_ul)
+        event = log.record(op, instrument=self.id, time_s=time_s, inputs=inputs,
+                           outputs=[(made, (outlet.id, "A1"), outlet.well.volume_ul)],
+                           params=self._lineage_params(entry, step=step),
+                           loss_ul=sum(volume for _, volume in inputs) - outlet.well.volume_ul)
         outlet.well = lineage.tag(outlet.well, made)
+        return event.seq
 
     def _inject(self, vial, step, entry):
         if step["mode"] == "pressure":
@@ -744,6 +752,8 @@ class HS8697(AnalyticalDevice):
     """Static valve-and-loop headspace: equilibrate, pressurize, fill the loop, inject into the GC inlet."""
 
     key = "agilent_hs8697"
+    _sample_path = "loop"
+    _sample_draw_kind = "headspace_draw"
     OFFICIAL_COMMANDS = ("open_hood", "close_hood", "leak_check", "vent_loop")
 
     def __init__(self, *, gc=None, faults=None, **kwargs):
@@ -1011,7 +1021,7 @@ class HS8697(AnalyticalDevice):
         if self.official_ops and (self._has_pneumatic_leak or not self._leak_passed):
             jitter = self._rng.gauss(0.0, _p("hs.unverified_leak_rsd"))
             leak_transfer_factor = max(0.1, min(1.0, 1.0 - _p("hs.unverified_leak_loss_fraction") + jitter))
-        removed, to_gc, condensed = {}, {}, {}
+        removed, to_gc, condensed, vented = {}, {}, {}, {}
         for name, item in vial.well.components.items():
             props = VOLATILES.get(name)
             if props is None or liquid_ml <= 0:
@@ -1025,12 +1035,15 @@ class HS8697(AnalyticalDevice):
             condensed[name] = in_loop * condensed_share
             to_gc[name] = in_loop - condensed[name]
             self._ledger["vented"][name] = self._ledger["vented"].get(name, 0.0) + leaving - in_loop
+            vented[name] = leaving - in_loop
         taken = sample_state.components({name: replace(vial.well.components[name], amount=amount)
                                          for name, amount in removed.items() if amount > 0})
         remaining = sample_state.subtract(vial.well.components, taken)
         vial.well = INJECT.apply(vial.well, result=replace(vial.well, components=remaining))
         entry["to_gc"], entry["condensed"], entry["equilibrium_fraction"] = to_gc, condensed, approach
         entry["overfilled"] = overfilled
+        if self._material_sink is not None:
+            entry["_material_draw_routes"] = [("headspace_vent", "vent", 0.0, vented)]
         return taken
 
     def _route(self, entry):
@@ -1047,6 +1060,12 @@ class HS8697(AnalyticalDevice):
         for name, amount in sample.items():
             self._ledger["waste"][name] = self._ledger["waste"].get(name, 0.0) + amount
         entry["eluted"] = sample
+        if self._material_sink is not None:
+            self._record_material("carryover_release", f"{self.id}:carryover", f"{self.id}:loop",
+                                  components=released)
+            self._record_material("loop_retention", f"{self.id}:loop", f"{self.id}:carryover",
+                                  components=self._ledger["carryover"])
+            self.gc._record_material("gc_handoff", f"{self.id}:loop", f"{self.gc.id}:inlet", components=sample)
         return sample
 
     def _measure(self, entry, sample):

@@ -351,6 +351,11 @@ class FreezeDryer(Station):
         return tp - 273.15, VIAL_AREAS_M2["product"] * max(0.0, ice_vapour_pressure_pa(tp) - pressure_pa) / resistance
 
     def _simulate(self, wells, positions, settings, stop_s=None):
+        return self.simulate_drying(wells, positions, settings, self.noise, stop_s=stop_s,
+                                    official_ops=self.official_ops)
+
+    @staticmethod
+    def simulate_drying(wells, positions, settings, noise, *, stop_s=None, official_ops=False, removed_water=None):
         dt = 60.0
         steps = settings["steps"]
         sensor = positions.index(settings["product_sensor"])
@@ -366,7 +371,7 @@ class FreezeDryer(Station):
         events.append({"time_min": 0.0, "event": "step_started", "step": 1})
         collapse_true = MATERIALS[EXCIPIENT]["collapse_c"]
         k_ref, ea = LYO_DESORPTION["k_ref_per_s"], LYO_DESORPTION["ea_kj"] * 1e3
-        if self.official_ops:
+        if official_ops:
             limit = float("inf") if stop_s is None else stop_s
         else:
             total_s = sum(step["term"] for step in steps) * 60.0
@@ -376,7 +381,7 @@ class FreezeDryer(Station):
         while t < limit - 1e-9:
             step = steps[index]
             check_pdt = step["phase"] == "primary" and settings["pressure_difference_test"]
-            if self.official_ops:
+            if official_ops:
                 # Keep the method clock grid and subdivide at actual controller boundaries.
                 boundary = min(next_tick, step_end)
                 if check_pdt and pdt_since is not None and primary_end is None:
@@ -408,7 +413,7 @@ class FreezeDryer(Station):
                     thickness0 = item["ice0"] / 1e6 / (917.0 * VIAL_AREAS_M2["product"])
                     dried = thickness0 * (1 - ice / item["ice0"])
                     resistance = LYO_RESISTANCE["r0"] + LYO_RESISTANCE["a1"] * dried / (1 + LYO_RESISTANCE["a2"] * dried)
-                    tp, rate = self.product_temperature(shelf, pressure_pa, resistance)
+                    tp, rate = FreezeDryer.product_temperature(shelf, pressure_pa, resistance)
                     removed = min(ice, rate * step_dt * 1e6)
                     if tp > collapse_true and well.amount(EXCIPIENT):
                         item["collapsed_mg"] += removed / item["ice0"] * well.amount(EXCIPIENT)
@@ -419,6 +424,8 @@ class FreezeDryer(Station):
                             dict(parts[EXCIPIENT].properties) | {"collapsed": collapsed}))
                     well = replace(_with(replace(well, components=sample_state.components(parts)), **{ICE: ice - removed}))
                     condenser_mg += removed
+                    if removed_water is not None:
+                        removed_water(i, ICE, removed)
                     flux_total += removed / step_dt
                 else:
                     tp = shelf
@@ -430,12 +437,14 @@ class FreezeDryer(Station):
                     k *= 1 - LYO_DESORPTION["collapse_factor"] * collapsed
                     new = target_water + (water - target_water) * exp(-k * step_dt) if water > target_water else water
                     condenser_mg += water - new
+                    if removed_water is not None:
+                        removed_water(i, WATER, water - new)
                     flux_total += (water - new) / step_dt
                     well = _with(well, **{WATER: new})
                 item["well"] = well
                 if i == sensor:
                     sensor_c = tp
-            if self.official_ops:
+            if official_ops:
                 t = end
                 if t >= next_tick - 1e-9:
                     next_tick += dt
@@ -454,34 +463,34 @@ class FreezeDryer(Station):
                     events.append({"time_min": round(t / 60.0, 2), "event": "sample_protection_off", "step": index + 1})
             if abs(t - round(t)) < 1e-6 and int(round(t)) % 300 == 0:
                 log_rows.append({"time_min": round(t / 60.0, 2), "step": index + 1, "phase": step["phase"],
-                                 "shelf_temperature_c": round(shelf + self.noise(0.1), 1),
-                                 "product_temperature_c": round(sensor_c + self.noise(0.1), 1),
-                                 "condenser_temperature_c": round(-85.0 + 2.0 * fraction + self.noise(0.1), 1),
-                                 "pressure_capacitive_mbar": round(pressure_pa / 100.0 + self.noise(0.0005), 4),
-                                 "pressure_pirani_mbar": round(pirani / 100.0 + self.noise(0.0005), 4)})
+                                 "shelf_temperature_c": round(shelf + noise(0.1), 1),
+                                 "product_temperature_c": round(sensor_c + noise(0.1), 1),
+                                 "condenser_temperature_c": round(-85.0 + 2.0 * fraction + noise(0.1), 1),
+                                 "pressure_capacitive_mbar": round(pressure_pa / 100.0 + noise(0.0005), 4),
+                                 "pressure_pirani_mbar": round(pirani / 100.0 + noise(0.0005), 4)})
             advance = t >= step_end - 1e-9
             next_index = index + 1
             if check_pdt:
                 if (pirani - pressure_pa) / 100.0 < settings["pdt_limit"]:
                     pdt_since = t if pdt_since is None else pdt_since
                     dwell_s = settings["pdt_term"] * 60.0
-                    dwell_met = t >= pdt_since + dwell_s if self.official_ops else t - pdt_since >= dwell_s
+                    dwell_met = t >= pdt_since + dwell_s if official_ops else t - pdt_since >= dwell_s
                     if dwell_met and primary_end is None:
                         primary_end = t
                         events.append({"time_min": round(t / 60.0, 2), "event": "pressure_difference_passed",
                                        "step": index + 1})
                         while next_index < len(steps) and steps[next_index]["phase"] == "primary":
                             next_index += 1
-                        if not self.official_ops:
+                        if not official_ops:
                             index = next_index - 1
                         advance = True
                 else:
                     pdt_since = None
             if advance:
-                if next_index >= len(steps) or (self.official_ops and t >= limit - 1e-9):
+                if next_index >= len(steps) or (official_ops and t >= limit - 1e-9):
                     break
                 index = next_index
-                if self.official_ops and steps[index]["phase"] != "primary":
+                if official_ops and steps[index]["phase"] != "primary":
                     # The pressure-difference observation window exists only during primary drying.
                     pdt_since = None
                 step_end = t + steps[index]["term"] * 60.0

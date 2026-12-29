@@ -1,4 +1,4 @@
-"""Build and audit local empty-carrier demonstrations for LabDojo Train."""
+"""Build and audit local demonstrations for LabDojo Train."""
 
 import argparse
 from pathlib import Path
@@ -31,6 +31,9 @@ def _parser():
         p.add_argument("--device", choices=("cpu", "cuda"), default="cpu", help="local model inference device")
 
     verify = actions.add_parser("verify", help="replay an archive without running any teacher")
+    convert = actions.add_parser("from-batch", help="export replayed demonstrations from a dev training batch")
+    convert.add_argument("source", type=Path, help="original train collect batch with host records")
+    convert.add_argument("--expected", required=True, help="independently saved batch manifest SHA-256")
     prepare = actions.add_parser("prepare-sft", help="write the audited messages to train.parquet")
     rl = actions.add_parser("prepare-rl", help="recreate the same split for verl GRPO")
     rl.add_argument("source", type=Path, nargs="?", help="use the exact split from a training archive")
@@ -44,7 +47,7 @@ def _parser():
     for p in (verify, prepare, evaluate):
         p.add_argument("source", type=Path, help="original archive with host records")
         p.add_argument("--expected", help="independently saved manifest SHA-256")
-    for p in (create, prepare, rl, evaluate):
+    for p in (create, convert, prepare, rl, evaluate):
         p.add_argument("--out", type=Path, required=True, help="new output directory")
     return parser
 
@@ -90,6 +93,10 @@ def _run(args):
         return verify_data(args.source, args.expected)
     if args.command == "assess":
         return assess(args.source, args.out, expected=args.expected, **_policy(args))
+    if args.command == "from-batch":
+        from .batch_data import from_batch
+
+        return from_batch(args.source, args.out, expected=args.expected)
     from .sft_data import prepare_rl, prepare_sft
 
     if args.command == "prepare-sft":

@@ -1,0 +1,890 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<link rel="icon" href="data:,">
+<title>LabDojo · Agent 轨迹</title>
+<style>
+:root{--ground:#f5f7fa;--ink:#17202d;--muted:#586475;--line:#e4e8ee;--rule:#edf0f4;--blue:#385ea9;--bad:#b03820;--good:#0c725a;--code:"SFMono-Regular",Menlo,Consolas,monospace;--rail:238px}
+*{box-sizing:border-box} [hidden]{display:none!important}
+body{margin:0;background:var(--ground);color:var(--ink);font:14px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+button,select,input{font:inherit;color:inherit;min-width:0;background:white;border:1px solid #d5dbe4;border-radius:7px;min-height:32px;padding:4px 11px}
+button,select{cursor:pointer}button:hover:not(:disabled){border-color:#a7b2c4;background:#f3f5f8}button:disabled{color:#6a7380;cursor:default;background:#f6f7f9}
+:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
+h1,h2,p,pre{margin:0}h1{font-size:23px;line-height:1.3;font-weight:610;letter-spacing:-.4px;overflow-wrap:anywhere}
+h2{font-size:16px;font-weight:600}.muted,small{font-size:12px;color:var(--muted)}.bar{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.push{margin-left:auto}
+header{display:flex;align-items:center;height:48px;padding-right:18px;gap:12px}
+.brand{width:var(--rail);display:flex;padding-left:18px;align-items:center;gap:9px;flex-shrink:0}
+.brand img{display:block;width:100px;height:auto}.brand span{font:26px/1 "Gill Sans",sans-serif;letter-spacing:-1.2px}.brand b{color:var(--blue);font-weight:600}
+.title{font-size:14px;font-weight:550}.primary{color:white;background:#1c2634;border-color:#1c2634;white-space:nowrap;display:flex;align-items:center;gap:6px}
+.primary:hover:not(:disabled){background:#303b4b}.compact{display:none}
+aside{position:fixed;left:0;top:48px;width:var(--rail);bottom:0;display:flex;flex-direction:column;padding:12px 12px 18px}
+aside .bar{margin:0 7px 10px;font-size:13px;color:var(--muted)}
+#runs{flex:1;overflow:auto}#runs button{display:block;border:0;background:transparent;border-radius:8px;width:100%;text-align:left;padding:11px 12px;margin-bottom:2px}
+#runs button:hover{background:#edf0f4}#runs button[aria-current=true]{background:#e5e9ef}
+#runs strong{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:570}
+#runs small{display:block;margin-top:4px}aside p{margin:14px 6px 0;line-height:1.8}
+main{margin:0 8px 8px var(--rail);background:white;border-radius:16px;border:1px solid var(--line);min-height:calc(100dvh - 56px);padding:24px}
+#empty{display:grid;gap:12px;place-items:center;text-align:center;border:1px dashed #bac4d3;padding:48px 16px;margin:12vh auto;max-width:680px;min-height:310px;border-radius:12px}
+#empty p{color:var(--muted);overflow-wrap:anywhere}#empty code{white-space:nowrap}#empty .primary{padding:9px 20px}body.drag main{outline:3px solid var(--blue);outline-offset:-4px}
+#notice{padding:10px 14px;background:#fff1ec;color:#933b26;margin-bottom:14px;border-radius:7px;overflow-wrap:anywhere}
+.summary{justify-content:space-between;gap:16px}.summary p{font-size:13px;margin-top:6px;color:var(--muted)}#runTitle{flex:1;min-width:180px}
+#bar button,#bar select{font-size:13px}#play{min-width:69px}.count{min-width:76px;text-align:center;font-weight:550}
+#plot{margin:22px 0 15px;position:relative;display:grid;--lane:106px;grid-template-columns:var(--lane) minmax(0,1fr);row-gap:4px;align-items:center}
+.track{display:flex;height:23px;align-items:center;position:relative;background:#f5f7fa;cursor:crosshair;touch-action:pan-y}
+.track i{display:block;position:absolute;top:2px;height:19px;border-radius:2px;background:var(--blue);min-width:1px;border-right:1px solid white;pointer-events:none}
+.track i.look{background:#a6b9dd}.track i.wait{background:#cbd4df}.track i.bad{background:#cc5539}.track i.fix{background:#19856a}.track i.done{background:#23344e}
+.label{font-size:12px;color:var(--muted);white-space:nowrap}.label b{font-weight:500;font-size:12px;margin-left:9px;color:#283853}
+#cursor{left:calc(var(--lane) + (100% - var(--lane)) * var(--p));position:absolute;z-index:1;top:-4px;bottom:19px;width:1px;background:#202b39;pointer-events:none}
+#cursor:before{content:"";position:absolute;top:-4px;left:-4px;border:4.5px solid transparent;border-top-color:#202b39}
+.axis{display:flex;position:relative;height:19px;color:var(--muted);font-size:11px}.axis span{position:absolute;transform:translateX(-50%);white-space:nowrap}
+.axis span:first-child{transform:none}.axis span:last-child:not(:first-child){transform:translateX(-100%)}
+#trackbar{border-bottom:1px solid var(--line);padding-bottom:16px;font-size:13px;gap:12px}
+#trackbar button{border:0;min-height:28px;background:transparent;padding:3px 0;color:var(--muted);text-decoration:underline;text-underline-offset:4px}
+#trackbar button.bad,.bad{color:var(--bad)}#trackbar button.fix,.fix{color:var(--good)}
+#trackbar button:hover{color:var(--ink)}
+/* A 1440px window leaves 1144px after the rail, inset, edge and padding. Split it into a log and detail. */
+.split{display:grid;grid-template-columns:minmax(300px,34%) minmax(0,1fr);min-height:425px;height:calc(100dvh - 414px)}
+.log{display:flex;flex-direction:column;min-height:0;border-right:1px solid var(--line);padding:18px 18px 0 0}
+#filter{flex:1;min-width:92px;width:100px;padding:6px 10px;font-size:13px}#filter::placeholder{color:#616d7c}#mode{font-size:13px;padding:6px 7px}
+#steps{overflow:auto;flex:1;margin:10px -5px 0 -6px;padding:0 4px 0 6px;scrollbar-width:thin}
+#steps button{width:100%;display:grid;align-items:center;grid-template-columns:30px minmax(0,1fr) auto;gap:12px;border:0;border-bottom:1px solid var(--rule);border-radius:0;font-size:13px;padding:8px 8px;text-align:left;min-height:45px}
+#steps .num,#steps time{color:var(--muted);font-size:12px;text-align:right}
+#steps .desc{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}#steps button[aria-current=true]{background:#edf2fa;border-radius:7px;border-color:transparent;font-weight:570}
+#steps .stamp{display:block;font-size:12px;color:var(--muted);font-weight:400;white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
+#steps button.bad .stamp{color:var(--bad)}#steps button.fix .stamp{color:var(--good)}
+#steps p{padding:18px 4px}.foot{display:flex;justify-content:space-between;color:var(--muted);font-size:12px;padding-top:10px}
+.detail{padding:18px 0 0 22px;min-width:0;display:flex;flex-direction:column;min-height:0}
+#state{font-size:12px;color:var(--muted)}#state.bad{color:var(--bad)}#state.fix{color:var(--good)}
+.metrics{display:flex;flex-wrap:wrap;gap:6px 18px;padding:10px 0 12px;color:var(--muted);font-size:12px}
+.metrics b{font-size:13px;color:var(--ink);font-weight:540;margin-left:6px}
+#body{overflow:auto;scrollbar-width:thin;min-height:120px}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;font:13px/1.65 var(--code);tab-size:4}
+#cmd{padding:13px 14px;background:#f3f6fa;border-radius:7px;color:#173b79}
+#cmd.shell:before{content:"$ ";color:#657691;user-select:none}
+#out{padding:9px 2px 12px;color:#28384c}#err{color:var(--bad)}
+.transfer{margin-top:12px;padding:12px 14px;border:1px solid var(--line);border-radius:7px;background:#fafbfd;font-size:12px}
+.transfer.partial{border-color:#ecd1c9;background:#fffaf8}
+.tx-head{display:flex;align-items:center;gap:6px 10px;flex-wrap:wrap;color:var(--muted)}
+.tx-head b,.tx-stop{color:var(--ink);overflow-wrap:anywhere}
+.tx-head strong{border-radius:4px;padding:2px 6px;color:#214988;background:#e6eefb}
+.tx-head strong.direct{color:#136044;background:#e2f3eb}
+.tx-note{color:var(--bad);margin-top:6px;overflow-wrap:anywhere}
+.tx-route{margin:9px 0 0;padding:0 5px 0 0;max-height:215px;overflow:auto;list-style:none;scrollbar-width:thin}
+.tx-route li{position:relative;display:grid;grid-template-columns:minmax(0,1fr) auto;gap:0 10px;padding:4px 0 4px 18px}
+.tx-route li:before{content:"";position:absolute;left:4px;top:0;bottom:0;width:1px;background:var(--line)}
+.tx-route li:first-child:before{top:12px}.tx-route li:last-child:before{bottom:calc(100% - 12px)}
+.tx-route li:after{content:"";position:absolute;top:9px;left:1px;width:7px;height:7px;border-radius:50%;background:#6682b5}
+.tx-route li:last-child:after{background:var(--good)}.partial .tx-route li:last-child:after{background:var(--bad)}
+.tx-route .tx-origin{margin-top:8px}.tx-route .tx-origin:before{top:12px}.tx-route li:has(+.tx-origin):before{bottom:calc(100% - 12px)}
+.tx-stop{font:12px/1.5 var(--code)}.tx-route small{color:var(--muted);font-size:12px;overflow-wrap:anywhere}
+#caption{margin-top:16px;color:var(--muted);font-size:12px}#caption span{margin-left:auto}
+#mobileList{display:none}.off{color:var(--muted)}
+@media(max-width:1050px){
+ aside,.brand+.title,header .muted{display:none}header{padding:0 12px;gap:10px}.brand{width:auto;padding:0}.compact{display:block}
+ header select{max-width:55%;flex:1;font-size:13px}main{margin-left:8px;padding:18px}.split{grid-template-columns:minmax(250px,36%) minmax(0,1fr)}
+ .log{padding-right:12px}.detail{padding-left:16px}#steps button{padding:7px 4px;gap:8px;grid-template-columns:23px 1fr auto}
+}
+@media(max-width:720px){
+ .brand img{width:78px}.brand span{font-size:21px}header{gap:8px;height:54px}header select{width:0;padding:4px;min-height:40px}.primary{min-height:40px;padding:6px 10px;font-size:13px}
+ main{margin:0;padding:18px;border-radius:0;border:0;min-height:calc(100dvh - 54px)}h1{font-size:20px}.summary{gap:12px}.summary p{font-size:13px}
+ #bar{width:100%;justify-content:space-between;gap:5px}#bar button,#bar select{min-height:40px;font-size:13px;padding:5px 9px}#bar .count{min-width:60px}#play{min-width:56px}
+ #plot{--lane:92px;margin:18px 0 12px;row-gap:3px}.track{height:21px}.track i{border:0;height:17px;border-radius:1px}
+ .label{font-size:13px}.label b{margin-left:4px;font-size:11px}#trackbar{gap:12px;padding-bottom:8px}#trackbar .push,.foot .kbd{display:none}#trackbar button{min-height:36px}#caption,#state{font-size:13px}
+ #mobileList{display:block;margin-left:auto!important}.split{display:block;height:auto;min-height:250px}.log{display:none;height:58vh;padding:14px 0 0;border:0}
+ .detail{padding:14px 0 0}#body{overflow:visible}.showlist .log{display:flex}.showlist .detail{display:none}
+ .metrics{gap:5px 12px;font-size:13px}pre{font-size:13px;word-break:break-word}#out,#err{padding-right:7px}#steps button{font-size:14px}#empty{margin:6vh auto}
+ .transfer{padding:10px 11px}
+}
+@media(max-width:360px){#bar button,#bar select{padding:4px 5px}#play{min-width:46px}#bar .count{min-width:44px;font-size:12px}#trackbar{gap:8px;font-size:12px}}
+@media(max-width:1050px){#open{margin-left:auto}}
+#trackbar button:disabled{color:var(--muted);text-decoration:none;cursor:default}
+#empty .formats{font-size:12px;line-height:1.8}#empty #choose{margin:6px auto}
+#clear{flex:none;white-space:nowrap;color:var(--muted)}header #switch{min-width:0}
+#switch:not([hidden])~#open{margin-left:0}
+html.embed :is(aside,.brand,header .muted,header .title){display:none}
+html.embed body{background:white}
+html.embed body:not(.loaded) header{display:none}
+html.embed header{height:56px;padding:0 20px;border-bottom:1px solid var(--line)}
+html.embed .compact{display:block;flex:1;max-width:520px;margin-right:auto}
+html.embed main{margin:0;padding:20px;border:0;border-radius:0;min-height:calc(100dvh - 56px)}
+html.embed body:not(.loaded) main{min-height:100dvh;display:grid;align-content:center}
+html.embed #empty{width:100%;margin:0 auto;border-color:#bfccde;background:#fbfcfe}
+html.embed .split{min-height:310px;height:calc(100dvh - 392px)}
+@media(max-width:720px){
+  html.embed header{height:52px;gap:6px;padding:0 12px}html.embed main{padding:14px}
+  html.embed .split{height:auto;min-height:0}html.embed .log{height:58dvh}
+  html.embed #empty{padding:32px 16px;min-height:0}#empty .formats{font-size:11px}
+  #clear{min-height:40px;padding:4px 8px;font-size:13px} #open svg{display:none}
+  html[lang=en] #bar button,html[lang=en] #bar select{padding-inline:6px}
+  html[lang=en] #bar .count{min-width:44px;font-size:12px}
+  html[lang=en] #trackbar{gap:9px;font-size:12px}
+  html[lang=en] #plot{--lane:98px}html[lang=en] .label{font-size:12px}
+}
+@media(max-width:420px){
+  html[lang=en] header .brand,.loaded:not(:has(#clear[hidden])) .brand{display:none}
+  html[lang=en] #bar button,html[lang=en] #bar select{font-size:12px;padding-inline:4px}
+  html[lang=en] #bar #play{min-width:42px}
+}
+</style>
+</head>
+<body>
+<header>
+  <div class="brand"><span>Lab<b>Dojo</b></span></div><div class="title">Agent 轨迹</div>
+  <select id="switch" class="compact" aria-label="选择轨迹"></select>
+  <span class="push muted">离线查看 · 支持拖入 JSONL / JSON</span>
+  <button id="clear" hidden>清空</button>
+  <button class="primary" id="open"><svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M10 13V3m-5 5 5-5 5 5M3 12v5h14v-5"/></svg>导入轨迹</button>
+  <input hidden id="files" type="file" multiple accept=".jsonl,.ndjson,.json">
+</header>
+<aside>
+  <div class="bar">运行记录 <span class="push" id="total"></span></div>
+  <nav id="runs" aria-label="运行记录"></nav>
+  <p class="muted">本机只读。文件留在浏览器内，回放不会执行命令或重新评分。</p>
+</aside>
+<main>
+  <p hidden id="notice" role="alert"></p>
+  <section id="empty">
+    <svg id="trace-mark" viewBox="0 0 152 48" width="152" height="48" fill="none" aria-hidden="true">
+      <path d="M0 8H152M0 24H152M0 40H152" stroke="#dfe5ef" stroke-width="1.5"/>
+      <path d="M4 8h28m5 0h9m66 0h8M53 24h12m5 0h14m16 0h10m18 0h20" stroke="#4166af" stroke-width="8"/>
+      <path d="M85 40h11" stroke="#208469" stroke-width="8"/><path d="M90.5 4V35" stroke="#284164" stroke-width="1.5"/>
+    </svg>
+    <h1 id="name">Agent 轨迹</h1>
+    <p>拖入一条或多条运行记录，逐步查看命令、回执和异常恢复。</p>
+    <button class="primary" id="choose">选择本地文件</button>
+    <p class="formats"><code>terminal.jsonl</code> · <code>record.json</code> · <code>native.jsonl</code> · <code>trajectory.json</code></p>
+    <p class="muted">文件仅在浏览器内读取，不上传，不执行命令。</p>
+  </section>
+  <section id="view" hidden>
+    <div class="bar summary">
+      <div id="runTitle"><p id="info"></p></div>
+      <div id="bar" class="bar">
+        <button id="prev" title="上一步 (←)">上一步</button>
+        <span class="count" id="at"></span>
+        <button id="next" title="下一步 (→)">下一步</button>
+        <button id="play">播放</button>
+        <select id="speed" aria-label="播放速度"><option value="1500">0.5×</option><option value="750" selected>1×</option><option value="375">2×</option><option value="188">4×</option></select>
+      </div>
+    </div>
+    <div id="plot" aria-label="按步骤排列的命令时间线"></div>
+    <div id="trackbar" class="bar">
+      <button id="jumpErr" class="bad">下个异常</button><button id="jumpFix" class="fix">下次恢复</button>
+      <button id="jumpEnd">查看提交</button>
+      <span class="muted push" id="source"></span>
+      <button id="mobileList">步骤列表</button>
+    </div>
+    <div class="split">
+      <section class="log">
+        <div class="bar"><input type="search" id="filter" placeholder="搜索命令或回执" aria-label="搜索命令或回执">
+          <select id="mode" aria-label="筛选步骤"><option value="">全部步骤</option><option value="bad">异常</option><option value="fix">恢复</option><option value="result">取数</option><option value="submit">提交</option></select></div>
+        <div id="steps"></div>
+        <div class="foot"><span id="length"></span><span class="kbd">← → 切步 · 空格播放</span></div>
+      </section>
+      <section class="detail">
+        <div class="bar"><h2 aria-live="polite" id="event"></h2><span id="state" class="push"></span></div>
+        <div id="metrics" class="metrics"></div>
+        <div id="body" tabindex="0" aria-label="命令及回执">
+          <pre id="cmd"></pre>
+          <section id="transfer" class="transfer" hidden aria-label="转运详情"></section>
+          <div class="bar" id="caption">回执<span id="offset"></span></div>
+          <pre id="out"></pre><pre id="err"></pre>
+        </div>
+      </section>
+    </div>
+  </section>
+</main>
+<script type="application/json" id="data">[]</script>
+
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const obj = x => x !== null && typeof x === "object" && !Array.isArray(x);
+const make = (tag, text = "", cls = "") => {
+  const el = document.createElement(tag);
+  el.textContent = text;
+  el.className = cls;
+  return el;
+};
+const options = new URLSearchParams(location.search);
+const embedded = options.get("embed") === "1" && window !== window.parent;
+document.documentElement.classList.toggle("embed", embedded);
+const labels = {
+  "Agent 轨迹": "Agent trajectories",
+  "选择轨迹": "Select a run",
+  "离线查看 · 支持拖入 JSONL / JSON": "Offline · Drop JSONL or JSON files here",
+  "导入轨迹": "Import",
+  "清空": "Clear",
+  "运行记录": "Runs",
+  "本机只读。文件留在浏览器内，回放不会执行命令或重新评分。": "Files stay in this tab. Viewing a run never executes commands or scores it again.",
+  "拖入一条或多条运行记录，逐步查看命令、回执和异常恢复。": "Drop one or more logs here to inspect commands, responses and recovery steps.",
+  "选择本地文件": "Choose files",
+  "文件仅在浏览器内读取，不上传，不执行命令。": "Files stay in your browser. No commands are executed.",
+  "上一步": "Prev",
+  "上一步 (←)": "Previous step (←)",
+  "下一步": "Next",
+  "下一步 (→)": "Next step (→)",
+  "播放": "Play",
+  "暂停": "Pause",
+  "播放速度": "Playback speed",
+  "按步骤排列的命令时间线": "Commands by step",
+  "下个异常": "Next error",
+  "下次恢复": "Next recovery",
+  "查看提交": "Submission",
+  "步骤列表": "Steps",
+  "查看详情": "Details",
+  "搜索命令或回执": "Search commands or responses",
+  "筛选步骤": "Filter steps",
+  "全部步骤": "All steps",
+  "异常": "Errors",
+  "恢复": "Recovery",
+  "取数": "Results",
+  "提交": "Submit",
+  "← → 切步 · 空格播放": "← → Step · Space to play",
+  "命令及回执": "Command and response",
+  "回执": "Response",
+  "查询与预约": "Discovery",
+  "设备操作": "Operations",
+  "等待与取数": "Wait / read",
+  "异常与恢复": "Error / fix",
+  "步骤": "Step",
+  "查看任务": "Task",
+  "查询帮助": "Help",
+  "查阅手册": "Manual",
+  "查看工单": "Work order",
+  "查看材料": "Stock",
+  "查看工作站": "Workcells",
+  "预约资源": "Reservation",
+  "检查工作站": "Workcell details",
+  "查询设备": "Devices",
+  "查询实验室": "Lab query",
+  "查询能力": "Capabilities",
+  "设置参数": "Settings",
+  "操作设备": "Operation",
+  "执行动作": "Action",
+  "转运": "Transfer",
+  "转运详情": "Transfer details",
+  "中途停止": "Interrupted",
+  "托架": "Rack",
+  "当前位置": "Current position",
+  "预查": "Preview",
+  "位置未确认": "Position unconfirmed",
+  "已在目标位置": "Already at destination",
+  "目标": "Target",
+  "剩余移动": "Moves left",
+  "未完成段耗时": "Time on failed hop",
+  "等待": "Wait",
+  "读取": "Read",
+  "获取结果": "Result",
+  "查询状态": "Status",
+  "检查预算": "Budget",
+  "恢复设备": "Recovery",
+  "提交答案": "Submission",
+  "终端命令": "Shell command",
+  "请求": "Requests",
+  "终端原文": "Terminal log",
+  "工单回执": "Work order",
+  "评测记录": "Evaluation log",
+  "CLI 回执": "CLI log",
+  "Harbor 观测": "Harbor log",
+  "无输出": "No output",
+  "异常回执": "Error",
+  "设备恢复": "Recovery",
+  "没有匹配的步骤": "No matching steps",
+  "仿真时间": "Sim. time",
+  "剩余时间": "Time left",
+  "剩余操作": "Ops left",
+  "参考": "Refs",
+  "枪头": "Tips",
+  "原生会话记录格式错误": "Invalid CLI session entry",
+  "原生请求编号或命令无效": "Invalid CLI sequence or command",
+  "原生请求参数无效": "Invalid CLI arguments",
+  "原生回执重复或请求编号不一致": "Duplicate or mismatched CLI response",
+  "ATIF 调用或观测编号无效": "Invalid ATIF call or observation ID",
+  "ATIF 每次调用需要一条文本观测": "ATIF requires one text observation per call",
+  "ATIF 需要配对的文本终端调用与观测": "ATIF requires matched shell commands and text observations",
+  "没有可展示的轨迹": "No steps to display",
+  "请将不同类型的记录分开导入": "Import each log type separately",
+  "输入超过 32 MiB，请分批导入": "Import at most 32 MiB at a time"
+};
+let en = options.get("lang") === "en";
+const t = s => en && Object.hasOwn(labels,s) ? labels[s] : s;
+// Bind only the fixed UI, before importing a file. Never translate user commands or observations.
+const fixed = [];
+for (const el of document.querySelectorAll("header, header *, aside, aside *, main, main *")) {
+  for (const node of [...el.childNodes, ...el.attributes]) {
+    if (node.nodeType !== Node.TEXT_NODE && !["aria-label","placeholder","title"].includes(node.nodeName)) continue;
+    const label = node.nodeValue.trim();
+    if (Object.hasOwn(labels,label)) fixed.push([node,node.nodeValue,label]);
+  }
+}
+function localize() {
+  document.documentElement.lang = en ? "en" : "zh-CN";
+  document.title = "LabDojo · " + t("Agent 轨迹");
+  for (const [node,raw,label] of fixed) node.nodeValue = raw.replace(label, t(label));
+}
+localize();
+const countText = n => en ? n + (n === 1 ? " step" : " steps") : n + " 步";
+const subtitle = run => t(run.kind) + " · " + countText(run.steps.length);
+let version = 0, warning = null;
+const runs = [];
+let current, pos = 0, timer = null, visible = [];
+const lanes = [
+  ["查询与预约", ["look"]], ["设备操作", ["act"]], ["等待与取数", ["wait"]],
+  ["异常与恢复", ["bad", "fix"]], ["提交", ["done"]]
+];
+const names = new Map(Object.entries({
+  task:"查看任务", help:"查询帮助", manual:"查阅手册", order:"查看工单", stock:"查看材料",
+  stations:"查看工作站", book:"预约资源", inspect:"检查工作站", list:"查询设备", lab:"查询实验室",
+  describe:"查询能力", set:"设置参数", call:"操作设备", run:"操作设备", act:"执行动作",
+  transfer:"转运", wait:"等待", read:"读取", result:"获取结果", status:"查询状态",
+  budget:"检查预算", recover:"恢复设备", submit:"提交答案"
+}));
+const quote = s => /^[\w./:@+-]+$/.test(s) ? s : "'" + s.replaceAll("'", "'\\''") + "'";
+const fmt = x => Number(x.toFixed(3)) + " s";
+const nonEmptyStr = v => typeof v === "string" && v.trim() ? v : null;
+const itemActions = new Set(["pick_item","return_item","load_item","unload_item"]);
+const moveActions = new Set(["move_carrier","store_plate","retrieve_plate","load_plate","unload_plate",
+  "load_special","unload_special",...itemActions]);
+const seconds = n => Number.isFinite(n) && n >= 0;
+const micros = n => Math.round(n * 1e6);
+const preview = x => obj(x) && (x.dry_run || x.status === "projected" || "within_budget" in x);
+const settled = x => !preview(x) && !x.error && !x.error_id && !x.rejected_after_seal &&
+  (!("ok" in x) || x.ok === true) && (!("status" in x) || ["ok","completed"].includes(x.status));
+function completedHop(h) {
+  return obj(h) && settled(h) && moveActions.has(h.action) &&
+    [h.device,h.from,h.to].every(nonEmptyStr) && h.from !== h.to &&
+    seconds(h.duration_s) && h.duration_s > 0 && seconds(h.time_s) && h.time_s >= h.duration_s;
+}
+function extractTransfer(op, failed, rec) {
+  // Plans and dry runs never count as movement. A failed trip only reports confirmed hops.
+  if (preview(rec) || rec.replay_of_seq != null || !["transfer","call"].includes(op)) return null;
+  const tx = failed ? rec.side_effects?.transfer : rec.result;
+  if (!obj(tx) || preview(tx) || (!failed && (rec.ok !== true || !settled(rec) || !settled(tx) ||
+      "failed_step" in tx || "failed_duration_s" in tx || "failed_carrier" in tx))) return null;
+  if (op === "call") {
+    // Metered calls also work in Auto, so the receipt proves a hop, not the session mode.
+    const {carrier, device, action, from_port:from, to_port:to, duration_s, time_s} = tx;
+    if (failed || rec.budget_delta?.moves !== 1 || !nonEmptyStr(carrier) ||
+        (rec.device && rec.device !== device) || (rec.action && rec.action !== action) ||
+        (rec.device_action && rec.device_action !== action) ||
+        !completedHop({...tx,from,to})) return null;
+    return {carrier, from, to, duration_s, moves:1, partial:false,
+      steps:[{from,to,device,action,duration_s,time_s}]};
+  }
+  if (!["auto", "direct"].includes(tx.transport_mode) ||
+      !nonEmptyStr(tx.carrier) || !nonEmptyStr(tx.from) || !seconds(tx.duration_s) ||
+      !Array.isArray(tx.steps) || tx.steps.length !== tx.moves) return null;
+  // Insert trips can start with a separate chain of rack moves. The item's
+  // origin is its pocket, not the first ring stop or the rack's final dock.
+  const tagged = tx.steps.some(h => obj(h) && "carrier" in h);
+  let port = tx.from, rack = null, rackPort = null, moved = false, lastUs = null, elapsedUs = 0;
+  for (const h of tx.steps) {
+    if (!completedHop(h) || (tagged && !nonEmptyStr(h.carrier))) return null;
+    const end = micros(h.time_s), duration = micros(h.duration_s);
+    if (!duration || !Number.isSafeInteger(end) || (lastUs !== null && end !== lastUs + duration)) return null;
+    lastUs = end;
+    elapsedUs += duration;
+    if (tagged && h.carrier !== tx.carrier) {
+      if (moved || h.action !== "move_carrier" || !tx.from.startsWith(h.carrier + ".") ||
+          (rack && (h.carrier !== rack || h.from !== rackPort))) return null;
+      rack = h.carrier;
+      rackPort = h.to;
+      continue;
+    }
+    if (h.from !== port || (!tagged && itemActions.has(h.action)) || (rack && !itemActions.has(h.action))) return null;
+    if (rack && !moved) {
+      const station = h.to.slice("exchange.".length);
+      if (h.action !== "pick_item" || !h.to.startsWith("exchange.") ||
+          !["bay." + station,"dock." + station].includes(rackPort)) return null;
+    }
+    moved = true;
+    port = h.to;
+  }
+  if (!failed && elapsedUs !== micros(tx.duration_s)) return null;
+  if ((rack && !moved && !failed) || (tx.to !== port && !(failed && tx.to === null))) return null;
+  if (failed && (("failed_step" in tx && tx.failed_step !== tx.moves + 1) ||
+      ("failed_duration_s" in tx && (!seconds(tx.failed_duration_s) ||
+        elapsedUs + micros(tx.failed_duration_s) !== micros(tx.duration_s))) ||
+      (rack && (tx.rack !== rack || (tx.rack_port !== null && tx.rack_port !== rackPort))))) return null;
+  return {...tx, partial:failed, mode:tx.transport_mode === "auto" ? "Auto" : "Direct"};
+}
+const tripMode = tx => tx.mode || (en ? "Device call" : "设备调用");
+function tripSummary(tx) {
+  const count = en ? tx.moves + (tx.moves === 1 ? " hop" : " hops") : tx.moves + " 段";
+  const progress = !tx.partial ? count : en ? count + " completed" : "已完成 " + count;
+  return progress + " · " + fmt(tx.duration_s);
+}
+function step(r, i, seen = new Map()) {
+  const terminal = obj(r) && typeof r.command === "string" && typeof r.stdout === "string";
+  const args = obj(r) && Array.isArray(r.argv) && r.argv.length && r.argv.every(x => typeof x === "string");
+  if (!terminal && !(obj(r) && obj(r.receipt) && (args || obj(r.request))))
+    throw inputError("第 " + (i+1) + " 条缺少终端文本或请求与回执", "Missing command or response at entry " + (i+1));
+  if (terminal && r.stderr !== undefined && typeof r.stderr !== "string") throw inputError("第 " + (i+1) + " 条标准错误输出格式不对", "Invalid stderr at entry " + (i+1));
+  const kind = terminal ? (r.atif ? "Harbor 观测" : "终端原文") : args ? "工单回执" : r.native ? "CLI 回执" : "评测记录";
+  const code = terminal ? r.exit_code : r.code;
+  const cmd = terminal ? r.command : args ? "labdojo " + r.argv.map(quote).join(" ") : JSON.stringify(r.request, null, 2);
+  const out = terminal ? r.stdout : JSON.stringify(r.receipt, null, 2);
+  const err = terminal && typeof r.stderr === "string" ? r.stderr : "";
+  let rec = terminal ? {} : r.receipt;
+  if (terminal && out.trimStart().startsWith("{")) {
+    try { const data = JSON.parse(out); if (obj(data)) rec = data; } catch { /* Mixed terminal output. */ }
+  }
+  const words = terminal ? cmd.trim().split(/\s+/) : args ? [...r.argv] : [r.request.op];
+  if (terminal && !/(^|\/)labdojo$/.test(words.shift())) words.length = 0;
+  const dryRun = words.includes("--dry-run") || preview(rec) || preview(rec.result);
+  let session = "default";
+  while (typeof words[0] === "string") {
+    if (["--json","--raw","--dry-run"].includes(words[0])) words.shift();
+    else if (words[0] === "--session") session = words.splice(0, 2)[1];
+    else if (words[0].startsWith("--session=")) session = words.shift().slice("--session=".length);
+    else if (words[0] === "--request-id") words.splice(0, 2);
+    else if (words[0].startsWith("--request-id=")) words.shift();
+    else break;
+  }
+  const op = words[0];
+  const error = nonEmptyStr(rec.error_id) || nonEmptyStr(rec.error?.error_id) || (out + "\n" + err).match(/^ERROR \[([^\]\n]+)\]/m)?.[1];
+  const bad = (Number.isInteger(code) && code !== 0) || rec.ok === false || Boolean(error) ||
+    obj(rec.error) || /^ERROR(?:\s|$)/m.test(out + "\n" + err);
+  // The native journal marks retries. The terminal returns the original JSON
+  // unchanged, so compare identical receipts only within this run and session.
+  let cached = r.replayed === true || (Number.isSafeInteger(rec.replay_of_seq) && rec.replay_of_seq >= 0);
+  if (op === "start" && !bad && !dryRun) {
+    const started = /^Local session ([A-Za-z0-9][A-Za-z0-9_.-]{0,63}) started\.(?:\r?\n)?$/.exec(out);
+    if (rec.result?.status === "started") seen.delete(rec.result.session);
+    else if (started) seen.delete(started[1]);
+  }
+  if ((terminal || args) && !dryRun && ["transfer","call"].includes(op) &&
+      nonEmptyStr(rec.request_id) && !rec.request_id.startsWith("req-auto-")) {
+    if (!seen.has(session)) seen.set(session, new Set());
+    const key = JSON.stringify([op,rec.request_id,rec.ok,rec.time_s,rec.result,rec.side_effects?.transfer]);
+    cached ||= seen.get(session).has(key);
+    seen.get(session).add(key);
+  }
+  const lane = bad ? "bad" : cached || dryRun ? "look" : op === "recover" ? "fix" : op === "submit" ? "done"
+    : ["wait","result","read"].includes(op) ? "wait"
+    : ["call","run","set","act","transfer"].includes(op) ? "act" : "look";
+  const title = dryRun ? "预查" : names.get(op) || (terminal ? "终端命令" : "请求");
+  const transfer = cached || dryRun ? null : extractTransfer(op, bad, rec);
+  const req = r.request?.arguments;
+  const target = nonEmptyStr(req?.to);
+  const desc = op === "submit" ? "submit"
+    : terminal || args ? cmd.replace(/^labdojo\s+/, "")
+    : op === "transfer" ? [op, nonEmptyStr(req?.carrier), target && "--to " + target].filter(Boolean).join(" ")
+    : [op, r.request.action?.do, req?.device, req?.action, req?.job].filter(nonEmptyStr).join(" ") || title;
+  const rem = out.match(/^Remaining\s+([\d.]+) s\s*\|\s*(\d+) ops\s*\|\s*(\d+) refs\s*\|\s*(\d+) tips\s*\|\s*(\d+) requests\s*$/m);
+  const native = rec.budget_remaining;
+  const budget = native ? {...native, seconds_left:native.seconds_left ?? native.time_s, operations_left:native.operations_left ?? native.actions,
+    tips_left:native.tips_left ?? native.tips} : (rem ? {
+    seconds_left:+rem[1], operations_left:+rem[2], references_left:+rem[3], tips_left:+rem[4], requests_left:+rem[5]
+  } : {});
+  const t = rec.time_s ?? Number(out.match(/^time_s[:=]\s*([\d.]+)/m)?.[1]);
+  return {kind, code, cmd, out, err, op, title, desc, lane, error, budget, t, transfer, cached, shell:!!(terminal || args), elapsed:terminal ? r.elapsed_s : null};
+}
+// 只配对 CLI 请求与公开回执。会话元数据、内部真值和重复的日志内容不进入详情。
+function nativeRows(rows) {
+  const fields = ("request_seq request_id replay_of_seq ok exit_code device device_action job measurement_id time_s done " +
+    "budget_delta budget_remaining error_class error_id parameter fix side_effects state_after rejected_after_seal").split(" ");
+  const requests = new Map();
+  for (const e of rows) {
+    if (!obj(e)) throw new Error("原生会话记录格式错误");
+    if (e.record_type === "request") {
+      if (!Number.isInteger(e.seq) || requests.has(e.seq) || typeof e.command !== "string") throw new Error("原生请求编号或命令无效");
+      if (e.arguments !== undefined && !obj(e.arguments)) throw new Error("原生请求参数无效");
+      const args = {...e.arguments};
+      delete args.caller;
+      delete args._cli_request;
+      requests.set(e.seq,{id:e.request_id, native:true, replayed:Number.isSafeInteger(e.replay_of_seq) && e.replay_of_seq >= 0,
+        request:{op:e.command, arguments:"raw_tokens" in args ? {} : args}});
+    } else if (e.record_type === "receipt") {
+      const r = requests.get(e.request_seq);
+      if (!r || r.id !== e.request_id || r.receipt) throw new Error("原生回执重复或请求编号不一致");
+      r.receipt = Object.fromEntries(fields.filter(k => k in e).map(k => [k,e[k]]));
+      if (!["log","batch"].includes(r.request.op) && "result" in e) r.receipt.result = e.result;
+      r.code = e.exit_code;
+    }
+  }
+  return [...requests.values()];
+}
+// Harbor ATIF 的观测按调用 ID 关联，避免并发工具输出错配。
+function atifRows(steps) {
+  const rows = [];
+  for (const step of steps) {
+    if (step?.source !== "agent" || !step.tool_calls?.length) continue;
+    const calls = step.tool_calls, results = step.observation?.results || [];
+    if (!Array.isArray(calls) || !Array.isArray(results) || results.length !== calls.length) throw new Error("ATIF 每次调用需要一条文本观测");
+    const output = new Map();
+    for (const result of results) {
+      const id = result?.source_call_id ?? null;
+      if ((typeof id !== "string" && !(id === null && calls.length === 1)) || output.has(id))
+        throw new Error("ATIF 调用或观测编号无效");
+      output.set(id, result?.content);
+    }
+    for (const call of calls) {
+      if (typeof call?.tool_call_id !== "string") throw new Error("ATIF 调用或观测编号无效");
+      const key = calls.length === 1 && output.has(null) ? null : call.tool_call_id;
+      const command = call.arguments?.command ?? call.arguments?.cmd;
+      const stdout = output.get(key);
+      if (typeof command !== "string" || typeof stdout !== "string") throw new Error("ATIF 需要配对的文本终端调用与观测");
+      rows.push({command, stdout, atif:true});
+      output.delete(key);
+    }
+  }
+  return rows;
+}
+function trace({name, rows}) {
+  if (obj(rows)) {
+    if (String(rows.schema_version).startsWith("ATIF-") && Array.isArray(rows.steps)) rows = atifRows(rows.steps);
+    else rows = rows.control?.requests ?? rows.journal ?? rows.requests ?? rows.result?.entries ?? rows.entries ?? [rows];
+  }
+  if (Array.isArray(rows) && rows[0]?.record_type) rows = nativeRows(rows);
+  if (!Array.isArray(rows) || !rows.length) throw new Error("没有可展示的轨迹");
+  const seen = new Map();
+  const steps = rows.map((row,i) => step(row,i,seen));
+  const kind = steps[0].kind;
+  if (steps.some(x => x.kind !== kind)) throw new Error("请将不同类型的记录分开导入");
+  const short = name;
+  return {name, short, kind, steps};
+}
+function parse(text) {
+  text = text.replace(/^\uFEFF/, "");
+  try { return JSON.parse(text); }
+  catch {
+    const rows = [];
+    text.split(/\r?\n/).forEach((line, i) => {
+      if (!line.trim()) return;
+      try { rows.push(JSON.parse(line)); }
+      catch { throw inputError("第 " + (i+1) + " 行 JSON 无效，请导入 JSON 或 JSONL 记录", "Invalid JSON on line " + (i+1) + ". Select a JSON or JSONL log."); }
+    });
+    return rows;
+  }
+}
+function add(items) {
+  const first = runs.length;
+  for (const run of items) {
+    const i = runs.length;
+    runs.push(run);
+    const b = make("button");
+    b.title = run.name;
+    if (runs.slice(0,i).some(r => r.short === run.short)) run.short += " (" + (i + 1) + ")";
+    b.append(make("strong",run.short), make("small",subtitle(run)));
+    b.onclick = () => select(i);
+    $("runs").append(b);
+    $("switch").add(new Option(run.short,i));
+  }
+  $("total").textContent = runs.length;
+  $("switch").hidden = !runs.length;
+  return first;
+}
+function select(index, start = 0) {
+  stop();
+  current = runs[index];
+  $("empty").hidden = true;
+  $("view").hidden = false;
+  $("switch").value = index;
+  Array.from($("runs").children).forEach((b,i) => b.setAttribute("aria-current", String(i === index)));
+  $("runTitle").prepend($("name"));
+  $("name").textContent = current.short;
+  $("name").title = current.name;
+  $("clear").hidden = false;
+  document.body.classList.add("loaded");
+  heading();
+  $("play").disabled = current.steps.length < 2;
+  $("filter").value = $("mode").value = "";
+  pos = Math.max(0, Math.min(start, current.steps.length - 1));
+  timeline();
+  list();
+  show(pos);
+}
+function heading() {
+  const {steps,kind} = current;
+  const count = lane => steps.filter(x => x.lane === lane).length;
+  $("info").textContent = countText(steps.length) + (en
+    ? " · Errors " + count("bad") + " · Recoveries " + count("fix")
+    : " · " + count("bad") + " 条异常回执 · " + count("fix") + " 次恢复");
+  $("source").textContent = t(kind) + (kind === "工单回执" ? (en ? " · Commands reconstructed" : " · 命令按参数还原") : "")
+    + (en ? " · Equal spacing per step" : " · 横轴按步骤等距排列");
+  $("jumpErr").disabled = !count("bad");
+  $("jumpFix").disabled = !count("fix");
+  $("jumpEnd").disabled = !steps.some(x => x.op === "submit");
+}
+function timeline() {
+  const plot = $("plot"), n = current.steps.length;
+  plot.replaceChildren();
+  for (const [label, ids] of lanes) {
+    const line = make("div","","track"), tag = make("div",t(label),"label");
+    current.steps.forEach((x,i) => {
+      if (!ids.includes(x.lane)) return;
+      const mark = make("i","",x.lane);
+      mark.style.left = 100 * i/n + "%";
+      mark.style.width = 100/n + "%";
+      line.append(mark);
+    });
+    tag.append(make("b",line.childElementCount));
+    const locate = e => Math.max(0, Math.min(n-1, Math.floor((e.clientX-line.getBoundingClientRect().left)*n/line.clientWidth)));
+    line.onmousemove = e => {const j = locate(e); line.title = (j+1) + "  " + current.steps[j].desc;};
+    line.onclick = e => move(locate(e));
+    plot.append(tag,line);
+  }
+  const axis = make("div","","axis"), cur = make("div");
+  cur.id = "cursor";
+  const num = Math.min(n, matchMedia("(max-width:720px)").matches ? 5 : 9);
+  for (let i=0; i<num; i++) {
+    const k = Math.round((n-1)*i/Math.max(1,num-1));
+    const tick = make("span",k+1);
+    tick.style.left = 100 * (k+0.5)/n + "%";
+    axis.append(tick);
+  }
+  plot.append(make("span",t("步骤"),"label"),axis,cur);
+  cursor();
+}
+function cursor() {
+  $("cursor").style.setProperty("--p", (pos + .5)/current.steps.length);
+}
+
+function cachedLabel(x) {
+  return x.op === "transfer" ? (en ? "Cached receipt · No new move" : "缓存回执 · 未再次搬运")
+    : (en ? "Cached receipt" : "缓存回执");
+}
+
+function list() {
+  const q = $("filter").value.toLowerCase().trim(), mode = $("mode").value;
+  const box = $("steps");
+  visible = [];
+  box.replaceChildren();
+  current.steps.forEach((x,i) => {
+    const stamp = x.cached ? cachedLabel(x) : x.transfer ? tripMode(x.transfer) + " · " + tripSummary(x.transfer) : "";
+    if (mode && mode !== x.lane && mode !== x.op) return;
+    if (q && ![x.cmd,x.out,x.err,x.title,t(x.title),stamp].some(s => s.toLowerCase().includes(q))) return;
+    const b = make("button","",x.lane), desc = make("span",x.desc,"desc");
+    b.dataset.step = i;
+    b.title = x.cmd;
+    b.setAttribute("aria-current",String(i === pos));
+    if (x.lane === "bad") desc.append(make("span",[x.error || t("异常回执"), stamp].filter(Boolean).join(" · "),"stamp"));
+    else if (x.lane === "fix") desc.append(make("span",t("设备恢复"),"stamp"));
+    else if (stamp) desc.append(make("span",stamp,"stamp"));
+    const time = Number.isFinite(x.t) ? fmt(x.t) : "";
+    b.append(make("span",i+1,"num"),desc,make("time",time));
+    b.onclick = () => move(i);
+    box.append(b);
+    visible.push(i);
+  });
+  if (!visible.length) box.append(make("p",t("没有匹配的步骤"),"muted"));
+  $("length").textContent = (en ? "Showing " : "显示 ") + visible.length + " / " + countText(current.steps.length);
+  follow();
+}
+function follow() {
+  const box = $("steps"), b = box.querySelector('[data-step="' + pos + '"]');
+  box.querySelector('[aria-current=true]')?.setAttribute("aria-current","false");
+  if (!b) return;
+  b.setAttribute("aria-current","true");
+  const top = b.getBoundingClientRect().top - box.getBoundingClientRect().top;
+  if (top < 0 || top+b.offsetHeight > box.clientHeight) box.scrollTop += top - (box.clientHeight - b.offsetHeight)/2;
+}
+function toggleList(flag) {
+  document.querySelector(".split").classList.toggle("showlist",flag);
+  $("mobileList").textContent = t(flag ? "查看详情" : "步骤列表");
+  if (flag) follow();
+}
+function renderTransfer(tx) {
+  const box = $("transfer");
+  box.replaceChildren();
+  box.hidden = !tx;
+  if (!tx) return;
+  box.classList.toggle("partial", Boolean(tx.partial));
+  const head = make("div", "", "tx-head");
+  head.append(make("strong",tripMode(tx),tx.transport_mode),make("b",tx.carrier),
+    make("span",tripSummary(tx)));
+  const mixed = tx.steps.some(h => h.carrier && h.carrier !== tx.carrier);
+  if (tx.partial) head.append(make("b",tx.to ? t("当前位置") + " · " + tx.to : t("位置未确认")));
+  else if (mixed || tx.moves > 4) head.append(make("b",tx.from + " → " + tx.to));
+  box.append(head);
+  const path = make("ol", "", "tx-route"), start = make("li");
+  let carrier = mixed ? tx.steps[0].carrier : tx.carrier;
+  start.append(make("span",mixed ? carrier + " · " + tx.steps[0].from : tx.from,"tx-stop"));
+  if (!tx.moves && !tx.partial) start.append(make("small",t("已在目标位置")));
+  path.append(start);
+  for (const h of tx.steps) {
+    if (mixed && carrier !== h.carrier) {
+      carrier = h.carrier;
+      const origin = make("li","","tx-origin");
+      origin.append(make("span",carrier + " · " + h.from,"tx-stop"));
+      path.append(origin);
+    }
+    const row = make("li");
+    row.append(make("span",h.to,"tx-stop"), make("time",fmt(h.time_s)),
+      make("small",(mixed ? carrier + " · " : "") + h.device + " · " + h.action), make("small","+" + fmt(h.duration_s)));
+    path.append(row);
+  }
+  box.append(path);
+  if (tx.partial) {
+    const note = [t("中途停止"), nonEmptyStr(tx.failed_carrier),
+      nonEmptyStr(tx.rack) && t("托架") + " " + tx.rack + " · " + (nonEmptyStr(tx.rack_port) || t("位置未确认")),
+      nonEmptyStr(tx.destination) && t("目标") + " " + tx.destination,
+      Number.isFinite(tx.failed_duration_s) && tx.failed_duration_s > 0 &&
+        t("未完成段耗时") + " " + fmt(tx.failed_duration_s)].filter(Boolean);
+    box.append(make("p",note.join(" · "),"tx-note"));
+  }
+}
+function show(i) {
+  const steps = current.steps, x = steps[i];
+  if (!x) return;
+  pos = i;
+  toggleList(false);
+  cursor();
+  follow();
+  $("at").textContent = (i+1) + " / " + steps.length;
+  $("prev").disabled = i === 0;
+  $("next").disabled = i === steps.length-1;
+  $("event").textContent = (en ? "Step " + (i+1) : "第 " + (i+1) + " 步") + " · " + t(x.title);
+  $("state").className = "push " + x.lane;
+  const state = x.lane === "bad" ? x.error || t("异常回执") : x.lane === "fix" ? t("恢复") : "";
+  $("state").textContent = [x.cached ? cachedLabel(x) : "", state, Number.isInteger(x.code) ? (en ? "Exit " : "退出码 ") + x.code : ""].filter(Boolean).join(" · ");
+  $("metrics").replaceChildren();
+  const m = x.budget;
+  for (const [name,value] of [["仿真时间",x.t],["剩余时间",m.seconds_left],["剩余操作",m.operations_left],
+      ["剩余移动",m.moves],["参考",m.references_left],["枪头",m.tips_left],["请求",m.requests_left]]) {
+    if (!Number.isFinite(value)) continue;
+    const el = make("span",t(name));
+    el.append(make("b",name.endsWith("时间") ? fmt(value) : value));
+    $("metrics").append(el);
+  }
+  $("cmd").textContent = x.cmd;
+  $("cmd").className = x.shell ? "shell" : "";
+  renderTransfer(x.transfer);
+  $("out").textContent = x.out || (x.err ? "" : t("无输出"));
+  $("err").textContent = x.err;
+  $("offset").textContent = Number.isFinite(x.elapsed) ? (en ? "Elapsed " : "终端累计 ") + fmt(x.elapsed) : "";
+  $("body").scrollTop = 0;
+  if (timer && i === steps.length - 1) stop();
+  if (!embedded) try { history.replaceState(null,"","#run=" + (+$("switch").value+1) + "&step=" + (i+1)); } catch { /* local file */ }
+}
+function stop() { clearInterval(timer); timer = null; $("play").textContent = t("播放"); }
+function move(i) { stop(); show(i); }
+function play() {
+  if (timer) return stop();
+  if (!current || current.steps.length < 2) return;
+  if (pos === current.steps.length-1) show(0);
+  $("play").textContent = t("暂停");
+  timer = setInterval(() => show(pos+1), +$("speed").value);
+}
+function jump(id) {
+  const steps = current.steps;
+  for (let k=1; k<=steps.length; k++) {
+    const j = (pos+k)%steps.length;
+    if (steps[j].lane === id || steps[j].op === id) return move(j);
+  }
+}
+function inputError(message, english) {
+  return Object.assign(new Error(message), {english});
+}
+function warn(error, name = "") {
+  warning = error ? {error, name} : null;
+  $("notice").hidden = !error;
+  const message = error && (en && error.english ? error.english : t(error.message));
+  $("notice").textContent = [name, message].filter(Boolean).join(" · ");
+}
+async function importFiles(files) {
+  if (!files.length) return;
+  stop();
+  const request = ++version;
+  const batch = [];
+  let name = "";
+  try {
+    if (files.reduce((sum,f) => sum+f.size,0) > 32*1024**2) throw new Error("输入超过 32 MiB，请分批导入");
+    for (const file of files) {
+      name = file.name;
+      batch.push(trace({name, rows:parse(await file.text())}));
+    }
+    if (request !== version) return;
+    warn(null);
+    select(add(batch));
+  } catch (e) { if (request === version) warn(e, name); }
+}
+$("switch").onchange = () => select(+$("switch").value);
+$("filter").oninput = $("mode").onchange = list;
+$("mobileList").onclick = () => toggleList(!document.querySelector(".showlist"));
+$("prev").onclick = () => move(pos-1);
+$("next").onclick = () => move(pos+1);
+$("jumpErr").onclick = () => jump("bad");
+$("jumpFix").onclick = () => jump("fix");
+$("jumpEnd").onclick = () => jump("submit");
+$("play").onclick = play;
+$("speed").onchange = () => { if (timer) {stop(); play();} };
+$("open").onclick = $("choose").onclick = () => $("files").click();
+$("files").onchange = e => {importFiles([...e.target.files]); e.target.value = "";};
+window.ondragover = e => {e.preventDefault(); document.body.classList.add("drag");};
+window.ondragleave = e => {if (!e.relatedTarget) document.body.classList.remove("drag");};
+window.ondrop = e => {e.preventDefault(); document.body.classList.remove("drag"); importFiles([...e.dataTransfer.files]);};
+matchMedia("(max-width:720px)").addEventListener("change", () => { if (current) timeline(); });
+window.onresize = () => { if (current) follow(); };
+window.onkeydown = e => {
+  if (!current || e.target.matches("input,select") || e.ctrlKey || e.metaKey || e.altKey) return;
+  if (e.key === "ArrowLeft") move(pos-1);
+  else if (e.key === "ArrowRight") move(pos+1);
+  else if (e.key === " " && !e.target.matches("button")) play();
+  else return;
+  e.preventDefault();
+};
+function clearRuns() {
+  version++;
+  stop();
+  current = null;
+  runs.length = visible.length = pos = 0;
+  $("data").textContent = "[]";
+  $("switch").replaceChildren();
+  $("runs").replaceChildren();
+  for (const id of ["plot","steps","cmd","transfer","out","err","event","metrics","offset","state","source","info","length","at"]) $(id).replaceChildren();
+  $("transfer").hidden = true;
+  $("transfer").className = "transfer";
+  $("filter").value = $("mode").value = $("files").value = "";
+  $("total").textContent = "0";
+  $("switch").hidden = $("clear").hidden = $("view").hidden = true;
+  $("empty").hidden = false;
+  $("name").textContent = t("Agent 轨迹");
+  $("name").removeAttribute("title");
+  $("trace-mark").after($("name"));
+  document.body.classList.remove("loaded");
+  warn(null);
+  if (!embedded) try {history.replaceState(null,"",location.pathname+location.search);} catch { /* local file */ }
+}
+$("clear").onclick = clearRuns;
+window.pauseTrajectory = stop;
+window.importTraceFiles = importFiles;
+window.setReplayLanguage = language => {
+  if (en === (language === "en")) return;
+  en = language === "en";
+  localize();
+  if (warning) warn(warning.error, warning.name);
+  if (!current) {
+    $("name").textContent = t("Agent 轨迹");
+    return;
+  }
+  const expanded = !!document.querySelector(".showlist");
+  const offset = $("body").scrollTop;
+  Array.from($("runs").children).forEach((b,i) => b.querySelector("small").textContent = subtitle(runs[i]));
+  heading();
+  timeline();
+  list();
+  show(pos);
+  if (expanded) toggleList(true);
+  $("body").scrollTop = offset;
+  $("play").textContent = t(timer ? "暂停" : "播放");
+};
+function navigate() {
+  const h = new URLSearchParams(location.hash.slice(1));
+  const index = Number(h.get("run")) - 1;
+  const start = Number(h.get("step")) - 1;
+  if (runs.length) select(runs[index] ? index : 0, Number.isSafeInteger(start) ? start : 0);
+}
+window.onhashchange = navigate;
+try {
+  add(JSON.parse($("data").textContent).map(trace));
+  navigate();
+} catch(e) {warn(e);}
+</script>
+</body>
+</html>

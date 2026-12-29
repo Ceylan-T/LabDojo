@@ -1,0 +1,4 @@
+interface:
+  display_name: "LabDojo"
+  short_description: "Operate a simulated wet lab through the LabDojo CLI"
+  default_prompt: "Use $labdojo to inspect a virtual lab and compare two wells using the available plate reader."

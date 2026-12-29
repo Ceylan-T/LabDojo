@@ -208,6 +208,7 @@ def attach_simready_device(
     ambient_rh: float = 0.45,
     public_meta: Mapping[str, Any] | None = None,
     hidden_meta: Mapping[str, Any] | None = None,
+    legacy_r1_slots: bool = True,
 ) -> Any:
     """Lazily instantiate and attach one of the 15 Wave R1+R2+R3 SimReady adapters onto ``world``."""
     if asset_id in SIMREADY_R3_ASSETS:
@@ -239,6 +240,7 @@ def attach_simready_device(
 
     return create_simready_r1_adapter(
         asset_id,
+        legacy_slots=legacy_r1_slots,
         device_id=device_id,
         world=world,
         seed=seed,

@@ -51,6 +51,9 @@ from labdojo.simulator.world_deadlines import (
     seconds_to_us,
     us_to_seconds,
 )
+from labdojo.simulator._world_conversion_material import (
+    record_ignite_material_flows,
+)
 from labdojo.simulator.world_slots import SlotKey, TransferReceipt
 
 
@@ -647,10 +650,10 @@ class WorldNanoAssemblrAdapter:
         before_wells: dict[str, tuple[Carrier, str, Well]],
         after_wells: dict[str, tuple[Carrier, str, Well]],
         waste_entries: list[tuple[str, Well]],
-    ) -> None:
+    ) -> int | None:
         log = world.lineage
         if log is None:
-            return
+            return None
         src_ids: dict[str, str] = {}
         for port, (carrier, wname, before_w) in before_wells.items():
             if port == "collection" and before_w.volume_ul <= 0.0 and not before_w.components:
@@ -693,7 +696,8 @@ class WorldNanoAssemblrAdapter:
                     lin.record_component_mapping_receipts(
                         log, ev.seq, inputs[0][0], "waste", ss.components(waste_comps)
                     )
-            return
+                return ev.seq
+            return None
 
         # Formulation run: transform syringes -> collection tube (+ evaluator waste accounting).
         inputs = []
@@ -710,7 +714,7 @@ class WorldNanoAssemblrAdapter:
             inputs.append((src_ids["collection"], before_wells["collection"][2].volume_ul))
             parents.append(src_ids["collection"])
         if not inputs:
-            return
+            return None
         col_carrier, col_wname, col_after = after_wells["collection"]
         if col_after.volume_ul > 0.0:
             prod_id = log.new_node(tuple(dict.fromkeys(parents)), label=None, visible=log.agent_view)
@@ -738,6 +742,7 @@ class WorldNanoAssemblrAdapter:
                 lin.record_component_mapping_receipts(
                     log, ev.seq, prod_id, "waste", ss.components(waste_comps)
                 )
+            return ev.seq
         else:
             ev = log.record(
                 "consume",
@@ -752,6 +757,7 @@ class WorldNanoAssemblrAdapter:
                 lin.record_component_mapping_receipts(
                     log, ev.seq, inputs[0][0], "waste", ss.components(waste_comps)
                 )
+            return ev.seq
 
     def _settle_ctx(
         self,
@@ -820,7 +826,7 @@ class WorldNanoAssemblrAdapter:
                 }
             )
 
-        self._record_world_lineage(
+        lineage_seq = self._record_world_lineage(
             world,
             ctx,
             finished_s=finished_s,
@@ -830,6 +836,18 @@ class WorldNanoAssemblrAdapter:
         )
         for port, (carrier, _wname) in carriers_by_port.items():
             world.clock.commit_settlements(carrier.plate)
+        if world.material_version >= 2:
+            record_ignite_material_flows(
+                world,
+                device_id=self._device_id,
+                job_id=ctx.job_id,
+                op=ctx.op,
+                status=status,
+                before_wells=before_wells,
+                after_wells=after_wells,
+                waste_entries=waste_entries,
+                event_seq=lineage_seq,
+            )
 
         # Strictly filter public result (S2 isolation: zero hidden size/PDI/EE/N:P).
         pub_result: dict[str, Any] | None = None

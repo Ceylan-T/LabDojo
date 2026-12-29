@@ -14,17 +14,15 @@ from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
 from functools import lru_cache
-from hashlib import sha256
-import json
 from math import isfinite
 from pathlib import Path
-from stat import S_ISREG
 import tomllib
 from types import MappingProxyType
-from typing import Any, Literal, NoReturn
+from typing import Any, Literal
 from uuid import uuid4
 
 from labdojo.paths import ROOT
+from labdojo.labworld import CONNECTED_LAYOUT_ID, FULL_LAYOUT_IDS
 from labdojo.simulator.lab_world import DeviceFault, LabWorld, SlotCapability
 from labdojo.simulator.labware import Carrier
 from labdojo.simulator.sample_clock import Conditions
@@ -32,8 +30,13 @@ from labdojo.simulator.world_kbf_adapter import KBF_ASSET_ID, KBF_DEFAULT_ANCHOR
 from labdojo.simulator.world_reader_adapter import READER_ASSET_ID, READER_SLOT_ID, WorldAbsorbanceReaderAdapter, load_reader_asset
 from labdojo.simulator.world_slots import SlotKey, WorldSlotIndex
 
+from labdojo.labworld.transport import carriers_enabled, fields as transport_fields, r1_enabled
+from .scenario_inputs import (
+    UnifiedWorldConfigError, _canonical_sha256, _fail, expand_preview_scenario, load_raw_toml,
+)
 from . import unified_dsc2500_custody as _dc
 from . import unified_family_registry as _fr
+from . import unified_material as _um
 from . import unified_gridion_monitor as _gm
 from . import unified_hplc1260_custody as _hc
 from . import unified_mya4_custody as _mc
@@ -82,40 +85,15 @@ _FORBIDDEN_PUBLIC_LEAK_KEYS: frozenset[str] = frozenset((
 _READER_HIDDEN_KEYS: frozenset[str] = frozenset(("gain", "well_offsets_od", "stray_light", "plate_lot_od", "plate_lot_rfu", "hidden_meta"))
 _KBF_HIDDEN_KEYS: frozenset[str] = frozenset(("environment", "faults", "hidden_meta"))
 
-
-class UnifiedWorldConfigError(ValueError):
-    """Structured public configuration refusal with zero hidden values or raw provider chains."""
-
-    def __init__(self, error_id: str, message: str, fix: str | None = None) -> None:
-        self.error_id = str(error_id)
-        self.message = str(message)
-        self.fix = str(fix) if fix is not None else None
-        super().__init__(f"[{self.error_id}] {self.message}")
-        self.__cause__ = None
-        self.__context__ = None
-
-    def payload(self) -> dict[str, str]:
-        out = {"type": "UnifiedWorldConfigError", "error_id": self.error_id, "message": self.message}
-        if self.fix is not None:
-            out["fix"] = self.fix
-        return out
-
-
-def _fail(error_id: str, message: str, fix: str | None = None) -> NoReturn:
-    raise UnifiedWorldConfigError(error_id, message, fix)
-
-
 def _freeze_value(value: Any) -> Any:
     if isinstance(value, Mapping):
         return MappingProxyType({k: _freeze_value(v) for k, v in value.items()})
     return tuple(_freeze_value(item) for item in value) if isinstance(value, (list, tuple)) else value
 
-
 def _plain_copy(value: Any) -> Any:
     if isinstance(value, Mapping):
         return {k: _plain_copy(v) for k, v in value.items()}
     return [_plain_copy(item) for item in value] if isinstance(value, (list, tuple)) else deepcopy(value)
-
 
 @dataclass(frozen=True)
 class WorldBackendResolution:
@@ -124,7 +102,6 @@ class WorldBackendResolution:
     declared: bool
     source: Literal["default", "public"]
     raw_value: str | None
-
 
 @dataclass(frozen=True)
 class DeviceCapabilitySummary:
@@ -145,7 +122,6 @@ class DeviceCapabilitySummary:
             "handoff_mode": self.handoff_mode, "official_ops": self.official_ops,
         }
 
-
 @dataclass(frozen=True)
 class _ParsedDeviceSpec:
     device_id: str
@@ -157,7 +133,6 @@ class _ParsedDeviceSpec:
     parameters: Mapping[str, Any]
     public_meta: Mapping[str, Any]
 
-
 @dataclass(frozen=True)
 class _ParsedPortSpec:
     port_id: str
@@ -166,7 +141,6 @@ class _ParsedPortSpec:
     asset_port: str | None
     accepts: tuple[str, ...]
     label: str
-
 
 @dataclass(frozen=True)
 class _ParsedCarrierSpec:
@@ -177,7 +151,6 @@ class _ParsedCarrierSpec:
     label: str
     sealed: bool | None
     public_meta: Mapping[str, Any]
-
 
 @dataclass(frozen=True)
 class UnifiedWorldInputs:
@@ -213,24 +186,11 @@ class UnifiedWorldInputs:
     unified_full_families: bool = False
     inert_depth_sampling: bool = False
 
-
-def _canonical_sha256(value: Any) -> str:
-    encoded: str | None = None
-    try:
-        encoded = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
-    except (TypeError, ValueError):
-        encoded = None
-    if encoded is None:
-        _fail("InvalidConfig", "Configuration is not JSON-serializable")
-    return sha256(encoded.encode("utf-8")).hexdigest()
-
-
 def _req_str(value: object, label: str, error_id: str = "InvalidConfig", *, redact: bool = False) -> str:
     if type(value) is not str or not value or value != value.strip():
         detail = "" if redact else f", got {value!r}"
         _fail(error_id, f"{label} must be a non-empty string without surrounding whitespace{detail}")
     return value
-
 
 def _req_num(value: object, label: str, *, redact: bool = False) -> float:
     if type(value) not in (int, float) or not isfinite(value):
@@ -238,55 +198,14 @@ def _req_num(value: object, label: str, *, redact: bool = False) -> float:
         _fail("InvalidConfig", f"{label} must be a finite number{detail}")
     return float(value)
 
-
 @lru_cache(maxsize=1)
 def _kbf_catalog_capabilities() -> tuple[str, ...]:
     with (ROOT / "physchem_assets.toml").open("rb") as fh:
         return tuple(str(c) for c in tomllib.load(fh)["instruments"][KBF_ASSET_ID].get("capabilities", ()))
 
-
 @lru_cache(maxsize=1)
 def _reader_catalog_capabilities() -> tuple[str, ...]:
     return tuple(str(c) for c in load_reader_asset(READER_ASSET_ID).get("capabilities", ()))
-
-
-def load_raw_toml(source: Path | str | bytes | Mapping[str, Any], *, label: str = "config") -> tuple[dict[str, Any], str]:
-    """Load raw TOML from a Path, raw TOML string/bytes, or mapping without mutating caller input."""
-    if source is None:
-        _fail("MissingConfig", f"Missing required raw {label} configuration")
-    if isinstance(source, Mapping):
-        if not source:
-            _fail("MissingConfig", f"Empty {label} mapping")
-        copied = deepcopy(dict(source))
-        return copied, _canonical_sha256(copied)
-    if isinstance(source, Path):
-        if "\0" in str(source):
-            _fail("InvalidConfig", f"Invalid {label} path")
-        try:
-            if not S_ISREG(source.stat().st_mode):
-                _fail("InvalidConfig", f"{label} path is not a regular file")
-            raw_bytes = source.read_bytes()
-        except FileNotFoundError:
-            _fail("MissingConfig", f"{label} file not found")
-        except OSError:
-            _fail("InvalidConfig", f"Cannot read {label} file")
-    elif isinstance(source, bytes):
-        raw_bytes = source
-    elif isinstance(source, str):
-        raw_bytes = source.encode("utf-8")
-    else:
-        _fail("InvalidConfig", f"{label} must be a Path, raw TOML string/bytes, or mapping, got {type(source).__name__}")
-    if not raw_bytes.strip():
-        _fail("MissingConfig", f"Empty raw {label} TOML content")
-    parsed: dict[str, Any] | None = None
-    try:
-        parsed = tomllib.loads(raw_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, tomllib.TOMLDecodeError):
-        parsed = None
-    if parsed is None:
-        _fail("InvalidToml", f"Failed to parse {label} TOML")
-    return parsed, sha256(raw_bytes).hexdigest()
-
 
 def _layout_path_present(path: Path) -> bool:
     try:
@@ -504,13 +423,13 @@ def _parse_layout_devices(
 
 
 def _parse_layout_ports(
-    layout_data: Mapping[str, Any], devices_by_id: Mapping[str, _ParsedDeviceSpec], *,
+    layout_data: Mapping[str, Any], devices_by_id: Mapping[str, _ParsedDeviceSpec], *, extra_formats=(),
     allow_vial_2ml: bool = False, allow_mya_10ml: bool = False, allow_tzero_pan: bool = False, allow_full_families: bool = False,
 ) -> tuple[tuple[_ParsedPortSpec, ...], tuple[_ParsedPortSpec, ...]]:
     raw_ports = layout_data.get("ports")
     pairs = _iter_named_entries({} if raw_ports is None else raw_ports, section="ports", dup_error_id="DuplicateSlot")
     return _wp.parse_layout_ports(
-        pairs, devices_by_id, base_formats=SUPPORTED_EMPTY_CARRIER_FORMATS,
+        pairs, devices_by_id, base_formats=SUPPORTED_EMPTY_CARRIER_FORMATS.union(extra_formats),
         allow_vial_2ml=allow_vial_2ml, allow_mya_10ml=allow_mya_10ml, allow_tzero_pan=allow_tzero_pan,
         allow_full_families=allow_full_families, req_str=_req_str, fail=_fail, port_spec_cls=_ParsedPortSpec,
     )
@@ -632,14 +551,21 @@ def validate_unified_world_inputs(
     if resolved_layout is None:
         _fail("MissingConfig", "Scenario must provide [public].layout or explicit layout argument")
     layout_data, layout_sha = load_raw_toml(resolved_layout, label="layout")
-    if layout_for_backend is None:
-        resolve_world_backend(scenario_data, layout=layout_data)
-
-    public = scenario_data["public"]
+    public_sha = _canonical_sha256(scenario_data["public"])
+    public = expand_preview_scenario(scenario_data)["public"]
     task_id = _req_str(public.get("id"), "public.id")
     version = public.get("version")
     if type(version) is not int or version < 1:
         _fail("InvalidConfig", f"public.version must be a positive integer, got {version!r}")
+    if layout_data.get("id") == CONNECTED_LAYOUT_ID:
+        from labdojo.labworld.connected import expand_layout
+        layout_data = expand_layout(layout_data, version=version)
+    if layout_data.get("id") in FULL_LAYOUT_IDS:
+        from labdojo.labworld.layout import validate_full_layout
+        validate_full_layout(layout_data, version=version)
+    if layout_for_backend is None:
+        resolve_world_backend(scenario_data, layout=layout_data)
+
     brief = _req_str(public.get("brief"), "public.brief")
     clock_val = _req_str(public.get("clock"), "public.clock")
     if clock_val != "integrated":
@@ -653,12 +579,15 @@ def validate_unified_world_inputs(
             _fail("InvalidConfig", f"{flag} may only be declared under [public]")
         if type(public.get(flag, False)) is not bool:
             _fail("InvalidConfig", f"public.{flag} must be a boolean, got {public.get(flag)!r}")
+    opt_vals = tuple(public.get(flag, False) for flag in _OPT_FLAG_NAMES)
     (
         reader_blank_jobs, kbf_empty_program, kbf_empty_equilibrate,
         shaker_empty_custody, gridion_empty_monitor, hplc1260_empty_custody,
         mya4_empty_custody, dsc2500_empty_custody, unified_full_families, inert_depth_sampling,
-    ) = (bool(public.get(f, False)) for f in _OPT_FLAG_NAMES)
+    ) = opt_vals
     ambient, layout_id = _parse_environment(public.get("environment"), "public.environment", allow_none_rh=unified_full_families), _req_str(layout_data.get("id"), "layout.id")
+    if layout_id == CONNECTED_LAYOUT_ID and (version < 3 or not unified_full_families):
+        _fail("InvalidConfig", "full-v2 requires version 3 or later and unified_full_families")
     if "schema_version" in layout_data and (type(layout_data["schema_version"]) is not int or layout_data["schema_version"] != 1):
         _fail("InvalidConfig", f"layout.schema_version must be 1, got {layout_data['schema_version']!r}")
     devices = _parse_layout_devices(
@@ -679,24 +608,24 @@ def validate_unified_world_inputs(
         if flag and not ok_dev:
             _fail("InvalidConfig", req_msg)
     devices_by_id = {d.device_id: d for d in devices}
+    from labdojo.labworld import carrier_mount
+    multi = carriers_enabled(layout_id, version)
     bench_ports, device_ports = _parse_layout_ports(
-        layout_data, devices_by_id, allow_vial_2ml=hplc1260_empty_custody, allow_mya_10ml=mya4_empty_custody,
+        layout_data, devices_by_id, extra_formats=carrier_mount.LINE_FORMATS if multi else (), allow_vial_2ml=hplc1260_empty_custody, allow_mya_10ml=mya4_empty_custody,
         allow_tzero_pan=dsc2500_empty_custody, allow_full_families=unified_full_families,
     )
     carriers = _parse_empty_carriers(
         public, devices_by_id, bench_ports, device_ports, allow_vial_2ml=hplc1260_empty_custody,
         allow_mya_10ml=mya4_empty_custody, allow_tzero_pan=dsc2500_empty_custody, allow_full_families=unified_full_families,
     )
+    if multi:
+        carrier_mount.validate_reserved(carriers, _fail)
     hidden_seed, hidden_faults, hidden_stations, raw_hidden = _parse_hidden_config(scenario_data.get("hidden"), devices_by_id)
-    public_scenario_sha = _canonical_sha256(public)
-    opt_vals = (
-        reader_blank_jobs, kbf_empty_program, kbf_empty_equilibrate, shaker_empty_custody, gridion_empty_monitor,
-        hplc1260_empty_custody, mya4_empty_custody, dsc2500_empty_custody, unified_full_families, inert_depth_sampling,
-    )
     opt_flags = {k: True for k, on in zip(_OPT_FLAG_NAMES, opt_vals) if on}
-    extra_meta: dict[str, Any] = {"task_id": task_id, "task_version": version, "layout_id": layout_id, "world_backend": UNIFIED_WORLD_BACKEND, "clock": clock_val, **opt_flags}
+    extra_meta: dict[str, Any] = {"task_id": task_id, "task_version": version, "layout_id": layout_id, "world_backend": UNIFIED_WORLD_BACKEND, "clock": clock_val, **opt_flags,
+                                  **_um.policy(public, scenario_data, layout_data, unified_full_families, _fail)}
     return UnifiedWorldInputs(
-        backend_res, task_id, version, brief, layout_id, layout_ref, public_scenario_sha, scenario_sha, layout_sha,
+        backend_res, task_id, version, brief, layout_id, layout_ref, public_sha, scenario_sha, layout_sha,
         ambient, lineage_raw, devices, bench_ports, device_ports, carriers, hidden_seed, hidden_faults, hidden_stations,
         raw_hidden, _freeze_value(extra_meta), *opt_vals,
     )
@@ -725,7 +654,7 @@ class UnifiedWorldSession:
         adapters: Mapping[str, _UnifiedAdapter],
         device_capabilities: Mapping[str, DeviceCapabilitySummary],
         port_to_slot: Mapping[str, SlotKey], slot_to_port: Mapping[SlotKey, str],
-        bench_port_accepts: Mapping[SlotKey, tuple[str, ...]],
+        bench_port_accepts: Mapping[SlotKey, tuple[str, ...]], bindings=None,
     ) -> None:
         self.session_id, self.backend, self.world = session_id, UNIFIED_WORLD_BACKEND, world
         self.task_id, self.task_version, self.brief, self.layout_id = inputs.task_id, inputs.task_version, inputs.brief, inputs.layout_id
@@ -739,6 +668,12 @@ class UnifiedWorldSession:
         for flag in _OPT_FLAG_NAMES:
             setattr(self, flag, bool(getattr(inputs, flag)))
         opt_flags = {k: True for k in _OPT_FLAG_NAMES if getattr(self, k)}
+        self.zones = {d.device_id: d.public_meta["zone"] for d in inputs.devices
+                      if inputs.layout_id in FULL_LAYOUT_IDS and isinstance(d.public_meta.get("zone"), str)}
+        self.transport = _freeze_value(bindings if bindings is not None else _um.metered.bindings(inputs, port_to_slot, _fail))
+        opt_flags.update(transport_fields(inputs.public_extra_meta))
+        if world.material_version == 2:
+            opt_flags["material_version"] = 2
         public_manifest_raw = {
             "schema_version": UNIFIED_WORLD_SCHEMA_VERSION, "world_backend": UNIFIED_WORLD_BACKEND,
             "world_backend_source": inputs.backend.source, "task_id": inputs.task_id, "task_version": inputs.task_version,
@@ -773,9 +708,9 @@ class UnifiedWorldSession:
             for cid in sorted(self.world.carrier_ids())
         }
 
-    def public_snapshot(self) -> dict[str, Any]:
+    def public_snapshot(self, *, _view=None) -> dict[str, Any]:
         """S2-safe public snapshot for agent queries, dry-run inspection, and downstream CLI/MCP wiring."""
-        w_view = self.world.inspect()
+        w_view = self.world.inspect() if _view is None else _view
         slots_public: dict[str, dict[str, Any]] = {}
         for slot_key in sorted(self.world.slot_keys()):
             owner, sid = slot_key
@@ -794,14 +729,15 @@ class UnifiedWorldSession:
                 "slot": [owner, sid], "port_id": port_id,
                 "available": bool(slot_view["available"]), "occupant": slot_view["occupant"], "accepts": accepts,
             }
+        exposed = {k: v for k, v in w_view["devices"].items() if k in self.adapters}
         return {
             "schema_version": UNIFIED_WORLD_SCHEMA_VERSION, "world_backend": UNIFIED_WORLD_BACKEND,
             "session_id": self.session_id, "world_id": w_view["world_id"],
             "task_id": self.task_id, "task_version": self.task_version, "brief": self.brief,
-            "layout_id": self.layout_id, "families": list(self.families),
+            "layout_id": self.layout_id, "families": list(self.families), **transport_fields(self.public_manifest),
             "time_s": w_view["time_s"], "time_us": w_view["time_us"],
             "locations": self.public_locations(), "slots": slots_public,
-            "carriers": w_view["carriers"], "devices": _gm.project_world_devices(w_view["devices"], self.adapters, time_s=w_view["time_s"]),
+            "carriers": w_view["carriers"], "devices": _gm.project_world_devices(exposed, self.adapters, time_s=w_view["time_s"]),
             "device_capabilities": {dev_id: cap.to_public_dict() for dev_id, cap in sorted(self.device_capabilities.items())},
         }
 
@@ -821,9 +757,11 @@ class UnifiedWorldSession:
         return {"session_id": self.session_id, "host_input_manifest": self.host_input_manifest, "public_manifest": _plain_copy(self.public_manifest), "hidden_config": self.host_hidden_config, "world_truth": self.world.truth()}
 
 
-def _summarize_adapter_capabilities(world: LabWorld, dev: _ParsedDeviceSpec, adapter: Any) -> DeviceCapabilitySummary:
+def _summarize_adapter_capabilities(world: LabWorld, dev: _ParsedDeviceSpec, adapter: Any, binding) -> DeviceCapabilitySummary:
     if _fr.is_full_family_adapter(adapter):
         fam, caps, slot_caps, hmode, ops = _fr.summarize_full_family_capabilities(world, dev.device_id, dev.asset, adapter, dev.official_ops)
+        if world.material_version == 2:
+            caps = tuple(_um.schemas(dev.asset, transport=binding))
         return DeviceCapabilitySummary(dev.device_id, dev.asset, fam, caps, _freeze_value(slot_caps), hmode, ops)
     if dev.asset == _gm.GRIDION_ASSET_ID:
         assert isinstance(adapter, _gm.WorldGridIONEmptyAdapter)
@@ -854,6 +792,9 @@ def _verify_built_session(session: UnifiedWorldSession, inputs: UnifiedWorldInpu
     slot_index.check_invariants()
     assert world.time_us == 0, f"Initial unified session clock must start at 0 us, got {world.time_us}"
     expected = {c.carrier_id: c.slot_key for c in inputs.carriers}
+    if carriers_enabled(inputs.layout_id, inputs.task_version):
+        from labdojo.labworld.carrier_mount import initial_positions
+        expected.update(initial_positions())
     for device, adapter in session.adapters.items():
         for slot in getattr(adapter, "INTERNAL_CONSUMABLE_SLOTS", ()):
             cid = f"{device}__{slot}"
@@ -912,10 +853,10 @@ def build_unified_world_session(
     """Validate raw TOML inputs and construct a real two-family empty-carrier ``UnifiedWorldSession``."""
     inputs = validate_unified_world_inputs(scenario, layout=layout, base_dir=base_dir, require_two_family=require_two_family)
     sid = _req_str(session_id, "session_id") if session_id is not None else uuid4().hex
-    world = LabWorld(world_id=f"{inputs.task_id}_v{inputs.task_version}", slots=tuple(p.slot_key for p in inputs.bench_ports), seed=inputs.hidden_seed, ambient_conditions=inputs.ambient_conditions, lineage=inputs.lineage_mode, public_meta=_plain_copy(inputs.public_extra_meta), hidden_meta={"scenario_sha256": inputs.host_scenario_sha256, "public_scenario_sha256": inputs.public_scenario_sha256, "layout_sha256": inputs.layout_sha256})
+    world = LabWorld(world_id=f"{inputs.task_id}_v{inputs.task_version}", slots=tuple(p.slot_key for p in inputs.bench_ports),
+                     material_version=inputs.public_extra_meta.get("material_version", 1), seed=inputs.hidden_seed, ambient_conditions=inputs.ambient_conditions, lineage=inputs.lineage_mode, public_meta=_plain_copy(inputs.public_extra_meta), hidden_meta={"scenario_sha256": inputs.host_scenario_sha256, "public_scenario_sha256": inputs.public_scenario_sha256, "layout_sha256": inputs.layout_sha256})
 
     adapters: dict[str, _UnifiedAdapter] = {}
-    capabilities: dict[str, DeviceCapabilitySummary] = {}
     for dev in inputs.devices:
         dev_hidden = _plain_copy(inputs.hidden_stations.get(dev.device_id, {}))
         dev_faults = _plain_copy(inputs.hidden_faults.get(dev.device_id, {}))
@@ -927,6 +868,7 @@ def build_unified_world_session(
                     world, device_id=dev.device_id, asset=dev.asset, official_ops=dev.official_ops, dev_seed=dev_seed,
                     ambient_c=float(inputs.ambient_conditions.temperature_c or 22.0), public_meta=_plain_copy(dev.public_meta),
                     dev_hidden=dev_hidden, dev_faults=dev_faults, existing_adapters=adapters,
+                    legacy_r1_slots=not r1_enabled(inputs.layout_id, inputs.task_version),
                 )
             elif dev.asset == READER_ASSET_ID:
                 reader_kwargs: dict[str, Any] = {
@@ -954,8 +896,11 @@ def build_unified_world_session(
         if adapter is None:
             _fail("InvalidConfig", f"Invalid device configuration for {dev.device_id!r} ({dev.asset})")
         adapters[dev.device_id] = adapter
-        capabilities[dev.device_id] = _summarize_adapter_capabilities(world, dev, adapter)
 
+    port_to_slot, slot_to_port, bench_accepts = _um.prepare_world_ports(world, inputs, _fail)
+    bindings = _um.metered.bindings(inputs, port_to_slot, _fail)
+    capabilities = {d.device_id: _summarize_adapter_capabilities(world, d, adapters[d.device_id], bindings.get(d.device_id))
+                    for d in inputs.devices}
     blank_optics = (
         {str(wl): 0.0 for wl in sorted({int(w) for a in adapters.values() if isinstance(a, WorldAbsorbanceReaderAdapter) for w in a.inspect()["wavelengths_nm"]})}
         if inputs.reader_blank_jobs else None
@@ -963,25 +908,16 @@ def build_unified_world_session(
     hidden_carriers = inputs.raw_hidden.get("carriers", {}) if isinstance(inputs.raw_hidden, Mapping) else {}
     for cspec in inputs.carriers:
         seal_kw = ("sealed" if cspec.sealed else "none") if cspec.sealed is not None else None
-        opt_kw = {"extinction_per_mM_cm": dict(blank_optics)} if (blank_optics is not None and cspec.format == "microplate_96") else {}
+        hcfg = hidden_carriers.get(cspec.carrier_id) if isinstance(hidden_carriers, Mapping) else None
+        opt_kw = _um.carrier_optics(cspec, hcfg, blank_optics, world.material_version, _fail)
         if inputs.unified_full_families or inputs.inert_depth_sampling:
-            hcfg = hidden_carriers.get(cspec.carrier_id) if isinstance(hidden_carriers, Mapping) else None
             carrier = _fr.build_seeded_family_carrier(cspec.carrier_id, cspec.format, seal=seal_kw, label=cspec.label, public_meta=_plain_copy(cspec.public_meta), hidden_carrier_cfg=hcfg, opt_kw=opt_kw)
         else:
             carrier = _wp.build_unified_empty_carrier(cspec.carrier_id, cspec.format, seal=seal_kw, label=cspec.label, public_meta=_plain_copy(cspec.public_meta), opt_kw=opt_kw)
-        _wp.seat_unified_empty_carrier(world, adapters, carrier, cspec.slot_key)
-
-    port_to_slot = {p.port_id: p.slot_key for p in (*inputs.bench_ports, *inputs.device_ports)}
-    slot_to_port = {p.slot_key: p.port_id for p in (*inputs.bench_ports, *inputs.device_ports)}
-    bench_accepts = {p.slot_key: p.accepts for p in inputs.bench_ports}
-    for sk in world.slot_keys():
-        if sk not in slot_to_port:
-            pid = f"{sk[0]}.{sk[1]}"
-            slot_to_port[sk] = pid
-            port_to_slot.setdefault(pid, sk)
+        _um.seat_initial_carrier(world, adapters, capabilities, carrier, cspec.slot_key)
 
     session = UnifiedWorldSession(
-        session_id=sid, inputs=inputs, world=world, adapters=adapters, device_capabilities=capabilities,
+        session_id=sid, inputs=inputs, world=world, adapters=adapters, device_capabilities=capabilities, bindings=bindings,
         port_to_slot=port_to_slot, slot_to_port=slot_to_port, bench_port_accepts=bench_accepts,
     )
     _verify_built_session(session, inputs)

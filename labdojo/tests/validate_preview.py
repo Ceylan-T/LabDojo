@@ -131,7 +131,13 @@ class PreviewTests(unittest.TestCase):
         self.assertEqual(run, run_workflow())
 
     def test_public_command_loop(self):
-        with LocalLab() as lab, LocalLab() as other:
+        with LocalLab() as current:
+            task = current.command("task")["result"]
+            self.assertEqual(task["id"], "labworld-full")
+            self.assertEqual(task["transport_mode"], "auto")
+            self.assertTrue(current.command("describe", "clariostar_2", "--available")["ok"])
+        preview = ROOT / "examples" / "preview.toml"
+        with LocalLab(preview) as lab, LocalLab(preview) as other:
             task = lab.command("task")
             self.assertTrue(task["ok"])
             self.assertEqual(task["result"]["id"], "preview")
@@ -141,6 +147,12 @@ class PreviewTests(unittest.TestCase):
         lab.close()
         with self.assertRaises(RuntimeError):
             lab.command("status")
+
+    def test_trajectory_entry(self):
+        page = ROOT / "panel" / "trajectory.html"
+        self.assertIn("trajectory.html", (page.parent / "panel.js").read_text(encoding="utf-8"))
+        self.assertIn('data-replay="trajectory"', (page.parent / "index.html").read_text(encoding="utf-8"))
+        self.assertIn("File", page.read_text(encoding="utf-8"))
 
     def test_runtime_files(self):
         from labdojo.cli.stations.official_ops import MODE
@@ -413,8 +425,13 @@ class CheckRunnerTests(unittest.TestCase):
     def test_required_modules(self):
         expected = {
             "cli_core_split", "cli_fingerprint", "cli_guard", "preview", "calibrate", "reader_timing", "evalkit",
+            "evalkit_world", "evalkit_client", "evalkit_transport_modes", "train_world_task",
+            "labworld_docking", "named_commands", "insert_plan", "rack_host", "labworld_route_plan", "local_session", "transport_entry",
+            "validate_adapter", "validate_archive", "validate_async_recovery", "validate_compare_cli",
+            "validate_e2e", "validate_faults", "validate_pairing", "validate_report",
+            "validate_rules", "validate_transport", "validate_visibility",
             "train_dispatch", "train_env", "train_pipeline", "train_pool", "train_sampler",
-            "train_data", "train_scenarios", "train_selection", "train_teacher",
+            "train_batch_data", "train_data", "train_scenarios", "train_selection", "train_teacher",
         }
         self.assertEqual(set(check_runner.REQUIRED_CHECKS), expected)
         with patch.object(check_runner, "run") as run, contextlib.redirect_stderr(io.StringIO()):

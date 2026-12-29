@@ -15,7 +15,7 @@
   <a href="https://labdojo.ziran.science/replays.html?lang=zh"><img src="https://img.shields.io/badge/3D_Replays-Interactive_Demo-0d7a6d?style=flat-square" alt="交互式回放"></a>
   <a href="https://labdojo.ziran.science/docs/zh/"><img src="https://img.shields.io/badge/Docs-EN_%2F_%E4%B8%AD%E6%96%87-334155?style=flat-square" alt="文档"></a>
   <img src="https://img.shields.io/badge/Technical_Report-Coming_Soon-b45309?style=flat-square" alt="技术报告即将发布">
-  <a href="#快速开始"><img src="https://img.shields.io/badge/Code-v0.3.0_Research_Preview-2658b8?style=flat-square" alt="代码 v0.3.0 研究预览版"></a>
+  <a href="#快速开始"><img src="https://img.shields.io/badge/Code-v0.4.0_Research_Preview-2658b8?style=flat-square" alt="代码 v0.4.0 研究预览版"></a>
 </p>
 
 [![LabDojo 仪器墙，展示单台仪器、机器人工作站和自动化产线](assets/screenshots/instrument-wall.png)](https://labdojo.ziran.science/?lang=zh)
@@ -26,6 +26,7 @@ https://github.com/user-attachments/assets/f7ccd4ff-28c4-4afc-94f2-8a5edf5fd50b
 
 ## 项目动态
 
+- **[Dec. 29, 2026]** · **[LabDojo v0.4.0 Research Preview](https://github.com/LabDojo/LabDojo/releases/tag/v0.4.0)** 新增 [LabDojo Validate](#验证调度器)，可在相同的模拟故障下对比两个版本的调度器。多条 CLI 命令可以共用一个 [LabWorld 会话](#启动本地-labworld-会话)。评测、Harbor 导出、训练采样和示范数据生成也能复用[同一份工单](labdojo/evalkit/README.zh.md#world-task)。
 - **[Dec. 25, 2026]** · **LabDojo v0.3.0 Research Preview** 新增 [LabDojo Data](https://labdojo.ziran.science/docs/zh/guides/train/#_2) 和 [LabDojo Train](#训练路线策略)。你可以生成并复验智能体的示范轨迹，再用 [TRL 或 verl](https://labdojo.ziran.science/docs/zh/guides/train/) 对智能体进行监督微调（SFT）和强化学习（RL）。
 - **[Dec. 22, 2026]** · 随 v0.2.0 发布 **LabDojo Eval**。你可以为 AI 智能体[设计并运行湿实验评测](#评测智能体)，让各阶段共用一份资源预算，重放记录以复验得分，或将任务导出到 Harbor。
 - **[Dec. 22, 2026]** · 发布 **LabDojo Calibrate** 首个预览版。你可以用自己的日志估算单次读板耗时，也可以[用合成数据离线试跑](#校准读板耗时)。
@@ -68,11 +69,34 @@ labdojo workcell > run.json
 labdojo panel
 ```
 
-示例将仿真读数保存到 `run.json`。打开 [3D 面板](http://127.0.0.1:8765/)，可以切换中英文、浏览仪器和查看 9 个回放。其中 2 个示例在本地运行，另外 7 段官网录制的回放也可离线观看。按 `Ctrl+C` 停止面板。
+示例将仿真读数保存到 `run.json`。打开 [3D 面板](http://127.0.0.1:8765/)，可以切换中英文、浏览仪器和查看 9 个回放。其中 2 个示例在本地运行，另外 7 段官网录制的回放也可离线观看。在「回放」里导入本地 JSON 或 JSONL 轨迹，可以在浏览器中查看命令、回执和逐段转运过程。按 `Ctrl+C` 停止面板。
 
 `labdojo check` 检查本地安装和示例，不衡量仿真与真实仪器的一致性。官方基准和隐藏评测任务不包含在此预览版中。
 
+### 启动本地 LabWorld 会话
+
+以下命令可以逐条执行。会话会保留仿真时钟、设备状态和板的位置。如果宿主已经分配了实验室，直接使用现有连接，跳过 `start` 和 `stop`。
+
+```sh
+labdojo start
+labdojo list --action read_absorbance
+labdojo lab path --carrier P1 --to clariostar_2
+labdojo transfer P1 --to clariostar_2
+labdojo stop
+```
+
+默认布局使用资产目录 98 种型号中的 97 种，共有 182 个设备实例，其中包括 90 台工位机械臂。`P1` 是板号，`clariostar_2` 是第二台同型号读板仪。查路时板留在原位。转运时，动子在工位停靠，机械臂将板送入 `clariostar_2.tray`。
+
+并行实验可用 `labdojo start --session demo` 启动独立会话，用 `labdojo --session demo list` 查询，用 `labdojo stop --session demo` 结束。只停止自己创建的会话。详见 [Agent Skill](skills/labdojo/SKILL.md) 和[读板示例](skills/labdojo/references/reader.md)。
+
 ### 评测智能体
+
+在 LabWorld 中自建工单，只需编辑 `task.toml` 和中英文题面。用同一份工单进行本地复验、导出 Harbor 任务、采集训练轨迹和生成示范数据。可用目标和完整命令见[工单指南](labdojo/evalkit/README.zh.md#world-task)。
+
+```sh
+labdojo eval init screen-task --goal screen --lang zh
+labdojo eval check screen-task --seed 11 --lang zh
+```
 
 使用 **LabDojo Eval** 创建可编辑的任务，运行参考策略，并从初始状态回放运行过程以复验结果。独立运行器无需 Docker 或模型账户。
 
@@ -82,7 +106,18 @@ labdojo eval run scale --out scale-run --seed 11
 labdojo eval verify scale-run
 ```
 
-还可以用 `colorimeter` 读取光学信号，用 `queue` 测试调度决策，或用 `reader` 比较下文的两种读板耗时。通过 `labdojo eval init` 复制示例后，可以修改题面、动作、预算和评分函数。如何接入智能体、共享预算、导出到 Harbor 和汇总结果，详见[自建评测指南](labdojo/evalkit/README.zh.md)（[英文版](labdojo/evalkit/README.md)）。这些示例使用 Evaluation Protocol v0.1。
+还可以用 `colorimeter` 读取光学信号，用 `queue` 测试调度决策，或用 `reader` 比较下文的两种读板耗时。这四个模板可以自行修改。另一个示例 `labworld-transfer` 在 LabWorld 中转运一块空板，并核对托盘中的实际板号。为保证复验一致，该示例固定了文件版本。如何接入智能体、共享预算、导出到 Harbor 和汇总结果，详见[自建评测指南](labdojo/evalkit/README.zh.md)（[英文版](labdojo/evalkit/README.md)）。这些示例使用 Evaluation Protocol v0.1。
+
+### 验证调度器
+
+**LabDojo Validate** 让两个调度器在相同的虚拟工位上处理一组事件。先用同一版本跑两次，打开 `comparison/summary.html` 查看差异，再离线复验基线记录。
+
+```sh
+labdojo validate compare --baseline scheduler_a --candidate scheduler_a --transport python --out comparison --html comparison/summary.html
+labdojo validate replay --record comparison/baseline
+```
+
+把 `--candidate` 改为 `scheduler_b`，并换一个新的输出目录和报告路径。这个故意带错的示例应在 15 个场景中产生 8 项回归，命令以状态码 1 退出。示例只使用合成数据，不连接真实仪器。
 
 ### 训练路线策略
 
@@ -94,6 +129,8 @@ labdojo train verify train-run
 ```
 
 这组命令让随机策略在 4 个场景中各尝试 4 次。`verified` 表示能复现的轨迹数，`passed` 表示选对路线的次数。把 `random` 换成 `reference` 并指定新的输出目录，就能采集参考策略的示范。
+
+用 `labdojo train collect --task labworld-transfer --seeds 11 --group-size 2 --out transfer-batch` 采集同一空板任务的轨迹。独立保存命令返回的批次摘要，再按[自建评测指南](labdojo/evalkit/README.zh.md)用 `labdojo data from-batch` 从开发批次中导出复验通过的示范。
 
 要为监督微调（SFT）准备数据，可以让四种脚本策略分别生成示范。LabDojo 逐条重放，剔除失败、有多余操作或重复的轨迹。默认另留 8 个高延迟场景做验证。
 
@@ -213,6 +250,7 @@ labdojo calibrate run my-reader.json > calibrated-run.json
 - [x] [LabDojo v0.1.0 Research Preview](#快速开始)，包含仿真器源码、CLI、Python API 和 3D 面板
 - [x] [LabDojo v0.2.0](#评测智能体)，支持自建评测和读板计时校准
 - [x] [LabDojo v0.3.0](#训练路线策略)，支持示范数据复验和 TRL、verl 原生训练示例
+- [x] [LabDojo v0.4.0](#验证调度器)，新增调度器验证、跨进程共享 LabWorld 会话和本地轨迹导入
 
 ## 许可证
 

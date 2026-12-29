@@ -502,6 +502,7 @@ class WorldAbsorbanceReaderAdapter:
         self._positions_view: Mapping[str, str | None] = MappingProxyType(self._positions)
         self._world: LabWorld | None = None
         self._active: _ActiveReadContext | None = None
+        self._host_job: str | None = None
         self._job_seq: int = 0
         self._public_jobs: dict[str, dict[str, Any]] = {}
         self._job_ledger: dict[str, dict[str, Any]] = {}
@@ -630,6 +631,8 @@ class WorldAbsorbanceReaderAdapter:
 
     @property
     def state(self) -> DeviceState:
+        if self._reservation() is not None:
+            return "running"
         return self._reader._state  # type: ignore[return-value]
 
     @property
@@ -699,7 +702,30 @@ class WorldAbsorbanceReaderAdapter:
             )
         return READER_SLOT_ID
 
+    def _reservation(self) -> DeadlineJob | None:
+        if self._host_job is None or self._world is None:
+            return None
+        job = self._world.job(self._host_job)
+        return job if job.status == "running" else None
+
+    def start_host_busy(self, duration_s: float) -> None:
+        """Reserve an empty instrument on the shared clock. No measurement is issued."""
+        self._require_idle("reserve")
+        world = self._world
+        if world is None or self.loaded_carrier_id is not None:
+            raise ValueError("Reservation requires an attached empty reader")
+        us = seconds_to_us(duration_s, name="reservation_duration")
+        if us <= 0:
+            raise ValueError("Reservation must have a positive duration")
+        job = world.admit_job(
+            f"{self._device_id}/reserved-{world.time_us}", self._device_id,
+            deadline_us=world.time_us + us, metadata={"operation": "reservation"},
+        )
+        self._host_job = job.job_id
+
     def _require_idle(self, op: str) -> None:
+        if self._reservation() is not None:
+            raise SlotError("DeviceBusy", f"{self._device_id} is reserved", "wait until the reservation ends")
         st = self._reader._state
         if st == "faulted":
             raise DeviceFault(
@@ -1157,6 +1183,9 @@ class WorldAbsorbanceReaderAdapter:
 
     def next_deadline_s(self) -> float | None:
         """Public planned completion deadline of the running read, or ``None`` (never peeks faults)."""
+        reservation = self._reservation()
+        if reservation is not None:
+            return us_to_seconds(reservation.deadline_us)
         if self._active is None:
             return None
         return self._active.deadline_s
@@ -1441,7 +1470,7 @@ class WorldAbsorbanceReaderAdapter:
         view: dict[str, Any] = {
             "device_id": self._device_id,
             "asset": self._asset_id,
-            "state": self._reader._state,
+            "state": self.state,
             "tray_open": bool(self._reader._tray_open),
             "plate_id": self._positions[READER_SLOT_ID],
             "positions": {READER_SLOT_ID: self._positions[READER_SLOT_ID]},
@@ -1463,7 +1492,7 @@ class WorldAbsorbanceReaderAdapter:
         view: dict[str, Any] = {
             "device_id": self._device_id,
             "asset": self._asset_id,
-            "state": self._reader._state,
+            "state": self.state,
             "tray_open": bool(self._reader._tray_open),
             "positions": {READER_SLOT_ID: self._positions[READER_SLOT_ID]},
             "reader_time_s": float(self._reader._time_s),

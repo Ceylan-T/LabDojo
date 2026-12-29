@@ -37,6 +37,7 @@ from random import Random
 from types import MappingProxyType
 from typing import Any, Literal
 
+from labdojo.simulator import device_commands as dc
 from labdojo.simulator import lineage as lin
 from labdojo.simulator import sample_state as ss
 from labdojo.simulator.biophysics.instruments_calorimetry import (
@@ -69,6 +70,9 @@ from labdojo.simulator.world_deadlines import (
     us_to_seconds,
 )
 from labdojo.simulator.world_dsc2500_adapter import WorldDSC2500Adapter
+from labdojo.simulator.world_physchem_response import (
+    DSCRecording, PhyschemResponseError, complete_method, prepare_settings,
+)
 from labdojo.simulator.world_ignite_adapter import (
     IGNITE_SLOTS,
     WorldIgniteAdapterError,
@@ -286,6 +290,9 @@ PHYSCHEM_DECLARED_ERRORS: dict[str, str] = {
     "NoActiveJob": "The Physchem device has no active job to cancel.",
     "InvalidParameter": "One or more Physchem command arguments are invalid.",
     "CommandRejected": "The operation is not permitted in the current device or world state.",
+    "InsufficientSample": "The loaded carrier does not hold the sample required by the method.",
+    "CapacityExceeded": "The loaded material exceeds the method's capacity.",
+    "PanLimit": "The DSC program exceeds the temperature limit of the hermetic pan.",
 }
 
 
@@ -324,6 +331,9 @@ class _ActivePhyschemJob:
     deadline_us: int
     deadline_s: float
     params: dict[str, Any]
+    response: Any = None
+    secondary_carriers: tuple[str, ...] = ()
+    response_slots: tuple[int, ...] = ()
     fault_us: int | None = None
     fault_code: str | None = None
     fault_hidden_note: str | None = None
@@ -670,13 +680,20 @@ class WorldPhyschemDeviceAdapter:
         deadline_us = started_us + dur_us
         deadline_s = us_to_seconds(deadline_us)
 
-        if temperature_c is not None or relative_humidity is not None:
-            self.set_climate_setpoint(temperature_c=temperature_c, relative_humidity=relative_humidity)
-
         op_name = _check_nonempty_str(op or self._spec.default_op, name="op")
-        self._job_seq += 1
-        jid = _check_nonempty_str(job_id, name="job_id") if job_id is not None else f"{self._device_id}/{op_name}-{self._job_seq}"
-        armed = self._armed_faults.pop(0) if self._armed_faults else None
+        new_response = world.material_version >= 2 and self._asset_id != "ignite" and (
+            op_name == self._spec.default_op
+            or (self._asset_id == "metrohm_omnis" and op_name == "measure")
+            or (self._asset_id == "ta_dsc2500" and op_name == "run_sequence")
+        )
+        if new_response and params is not None and not isinstance(params, Mapping):
+            raise PhyschemFamilyAdapterError("InvalidParameter", "params must be a mapping")
+        jid = _check_nonempty_str(job_id, name="job_id") if job_id is not None else (
+            f"{self._device_id}/{op_name}-{self._job_seq + 1}"
+        )
+        if world.has_job(jid):
+            raise PhyschemFamilyAdapterError("CommandRejected", f"Job {jid!r} already exists", "use a new job ID")
+        armed = self._armed_faults[0] if self._armed_faults else None
         fault_us = (
             min(deadline_us, started_us + (armed.at_elapsed_us if armed.at_elapsed_us is not None else max(1, dur_us // 2)))
             if armed is not None
@@ -698,19 +715,72 @@ class WorldPhyschemDeviceAdapter:
             fault_code=armed.error_code if armed is not None else None,
             fault_hidden_note=armed.hidden_note if armed is not None else None,
         )
-        phases = ((fault_us, self._make_fault_cb(ctx)),) if fault_us is not None else None
-        self._active_job = ctx
-        self._state = "running"
-        self._standby = False
-        self._last_step_s = max(self._last_step_s, started_s)
+        phases = [(fault_us, self._make_fault_cb(ctx))] if fault_us is not None else []
+        if new_response:
+            try:
+                effective_temp = self._temperature_c if temperature_c is None else temperature_c
+                effective_rh = self._relative_humidity if relative_humidity is None else relative_humidity
+                if type(effective_temp) not in (int, float) or not isfinite(effective_temp):
+                    raise ValueError("temperature_c must be finite")
+                if type(effective_rh) not in (int, float) or not 0 <= effective_rh <= 1:
+                    raise ValueError("relative_humidity must be in [0, 1]")
+                settings = prepare_settings(self._asset_id, ctx.params, temperature_c=effective_temp,
+                                            rh=effective_rh, position=sid)
+                ctx.response = settings
+                if self._asset_id == "ta_dsc2500":
+                    ref_slot = settings.get("reference_slot")
+                    if ref_slot is None and sid == "sample_cell" and world.occupant((self.id, "reference_cell")) is not None:
+                        ref_slot = "reference_cell"
+                    if ref_slot is not None:
+                        ref_slot = self._resolve_slot_id(ref_slot)
+                        reference = world.occupant((self.id, ref_slot))
+                        if ref_slot == sid or reference is None:
+                            raise ValueError("reference_slot must hold a different pan")
+                        ctx.secondary_carriers = (reference,)
+                    ctx.response = DSCRecording(world, self.id, ctx, settings, effective_temp, self._purged)
+                    if ctx.response.pan_limit:
+                        raise PhyschemFamilyAdapterError("PanLimit", "The method exceeds the hermetic pan limit")
+                    phases.extend(ctx.response.phases())
+                elif self._asset_id == "buchi_lyo":
+                    others = [(int(slot), id_) for slot, id_ in self._positions.items() if slot != sid and id_]
+                    ctx.response_slots = (int(sid), *(slot for slot, _ in others))
+                    ctx.secondary_carriers = tuple(id_ for _, id_ in others)
+                    if settings["product_sensor"] not in ctx.response_slots:
+                        raise ValueError("product_sensor must name a loaded vial position")
+                elif self._asset_id == "nephelostar_plus" and "wells" in settings:
+                    requested = settings["wells"]
+                    fmt = world.get_carrier(cid).format_spec
+                    if (not isinstance(requested, list) or not requested
+                            or any(not isinstance(name, str) or not fmt.has_well(name) for name in requested)
+                            or len(set(requested)) != len(requested)):
+                        raise ValueError("wells must name distinct wells in the loaded carrier")
+            except (dc.ValidationError, ValueError) as exc:
+                raise PhyschemFamilyAdapterError("InvalidParameter", str(exc)) from None
+        if temperature_c is not None or relative_humidity is not None:
+            self.set_climate_setpoint(temperature_c=temperature_c, relative_humidity=relative_humidity)
+
         world.admit_job(
             jid,
             self._device_id,
             deadline_us=deadline_us,
             on_settle=self._on_settle,
             metadata={"device_id": self._device_id, "asset_id": self._asset_id, "op": op_name, "slot_id": sid},
-            phases=phases,
+            phases=phases or None,
         )
+        if ctx.response is not None:
+            if isinstance(ctx.response, DSCRecording):
+                ctx.response.initialize()
+            else:
+                for id_ in (cid, *ctx.secondary_carriers):
+                    # The instrument method owns the sorption/thermal reaction for this interval.
+                    world.clock.set_conditions(world.get_carrier(id_).plate, Conditions, settle=True)
+        self._job_seq += 1
+        if armed is not None:
+            self._armed_faults.pop(0)
+        self._active_job = ctx
+        self._state = "running"
+        self._standby = False
+        self._last_step_s = max(self._last_step_s, started_s)
         rec = self._build_receipt(ctx, status="running", ok=True, result=None)
         self._public_jobs[jid] = deepcopy(rec)
         self._job_ledger[jid] = {**deepcopy(rec), "truth": {}}
@@ -764,22 +834,38 @@ class WorldPhyschemDeviceAdapter:
             if self._spec.consumable_unit == "count" and used_s > 0.0
             else self._spec.consumable_rate_per_min * (used_s / 60.0)
         )
+        pub_result: dict[str, Any] | None = None
+        if ctx.response is not None and world is not None:
+            if status == "completed":
+                try:
+                    pub_result, actual_consumable = complete_method(world, self._asset_id, self.id, ctx, used_s)
+                    if actual_consumable is not None:
+                        cons_amount = actual_consumable
+                except PhyschemResponseError as exc:
+                    status, error = "failed", exc.error_id
+            if status != "completed" and self._asset_id == "metrohm_omnis":
+                cons_amount = 0.0
+            for id_ in (ctx.carrier_id, *ctx.secondary_carriers):
+                carrier = world.get_carrier(id_)
+                slot = world.carrier_record(id_).slot
+                assert slot is not None
+                world.clock.set_conditions(carrier.plate, lambda key=slot: world.slot_conditions(key), settle=True)
         self._record_consumable(cons_amount, time_s=finished_s, job_id=ctx.job_id, op=ctx.op)
 
-        pub_result: dict[str, Any] | None = None
         hid_truth: dict[str, Any] = {
             "consumable": self._spec.consumable_kind,
             "consumable_amount": round(cons_amount, 4),
             "temperature_c": round(self._temperature_c, 2),
             "relative_humidity": round(self._relative_humidity, 4),
         }
-        if status != "failed" and world is not None and world.has_carrier(ctx.carrier_id):
+        if ctx.response is None and status != "failed" and world is not None and world.has_carrier(ctx.carrier_id):
             carrier = world.get_carrier(ctx.carrier_id)
             well_names = tuple(carrier.plate.wells.keys())
             total_exc = sum(float(w.amount(EXCIPIENT)) for w in carrier.plate.wells.values())
             total_wat = sum(float(w.amount(WATER)) for w in carrier.plate.wells.values())
             total_vol = sum(float(w.volume_ul) for w in carrier.plate.wells.values())
-            if self._spec.destructive and status == "completed" and well_names:
+            if (self._spec.destructive and status == "completed" and well_names
+                    and (world.material_version < 2 or self._asset_id == "ignite")):
                 with world.clock.settled(carrier.plate, well_names) as sw:
                     log = world.lineage
                     for wn, w in sw.items():
@@ -851,7 +937,7 @@ class WorldPhyschemDeviceAdapter:
         if ctx is None or ctx.job_id != job.job_id or ctx.settled:
             raise PhyschemFamilyAdapterError("CommandRejected", f"no matching active job {job.job_id!r}", "check state")
         rec = self._settle_ctx(ctx, status="completed", finished_us=due_us, error=None)
-        return SettlementOutcome(status="completed", result=rec)
+        return SettlementOutcome(status=rec["status"], result=rec)
 
     def cancel(self, job_id: str | None = None, *, status: Literal["cancelled", "stopped"] = "cancelled") -> dict[str, Any]:
         world = self._require_world()

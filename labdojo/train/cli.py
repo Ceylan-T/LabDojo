@@ -13,7 +13,10 @@ def _parser():
     p = argparse.ArgumentParser(prog="labdojo train", description=__doc__)
     cmds = p.add_subparsers(dest="command", required=True)
     collect = cmds.add_parser("collect", help="sample verified groups with a trusted baseline")
-    collect.add_argument("--task", choices=SUPPORTED_TASKS, default="dispatch")
+    tasks = collect.add_mutually_exclusive_group()
+    tasks.add_argument("--task", choices=SUPPORTED_TASKS, default="dispatch")
+    tasks.add_argument("--world-task", type=Path, metavar="DIR",
+                       help="a local declarative LabWorld task package with its own budget")
     collect.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2, 3])
     collect.add_argument("--split", choices=("dev", "public"), default="dev")
     collect.add_argument("--group-size", type=int, default=4)
@@ -24,7 +27,9 @@ def _parser():
     collect.add_argument("--profile", type=Path, help="a verified local reader profile")
     collect.add_argument("--policy", choices=("reference", "random", "fixed"), default="reference")
     collect.add_argument("--workers", type=int, default=2)
-    collect.add_argument("--timeout-s", type=float, default=30.0)
+    collect.add_argument("--timeout-s", type=float,
+                         help="wall seconds per worker attempt (300 for --world-task, 30 otherwise). "
+                              "This does not change the task budget.")
     collect.add_argument("--retries", type=int, default=0)
     collect.add_argument("--out", type=Path, required=True)
 
@@ -59,12 +64,24 @@ def _run(args):
     if args.command == "collect":
         from .batch import BatchSpec, collect
 
-        spec = BatchSpec(task=args.task, seeds=args.seeds, group_size=args.group_size,
+        task = args.task
+        if args.world_task is not None:
+            from labdojo.evalkit.world.spec import Task
+
+            if args.profile is not None or args.time_s is not None:
+                raise ValueError("--world-task cannot be combined with --profile or --time-s")
+            task = Task.read(args.world_task)
+        spec = BatchSpec(task=task, seeds=args.seeds, group_size=args.group_size,
                          sampling_seed=args.sampling_seed, policy=args.policy, lang=args.lang,
                          max_turns=args.max_turns, split=args.split,
                          profile=read_json(args.profile) if args.profile else None,
                          limits={"time_s": args.time_s} if args.time_s is not None else None)
-        return collect(spec, args.out, workers=args.workers, timeout_s=args.timeout_s, retries=args.retries)
+        # A full LabWorld rollout includes startup and verification overhead.
+        # Keep this host deadline independent from the simulated clock and task limits.
+        timeout_s = args.timeout_s
+        if timeout_s is None:
+            timeout_s = 300.0 if args.world_task is not None else 30.0
+        return collect(spec, args.out, workers=args.workers, timeout_s=timeout_s, retries=args.retries)
     if args.command == "fit":
         from .demo import FitConfig, fit
 

@@ -78,6 +78,7 @@ from labdojo.simulator.labware import Carrier, Well
 from labdojo.simulator.pellet_conditions import SpinConditions
 from labdojo.simulator.sample_clock import Conditions
 from labdojo.simulator.station_protocol import (
+    CarrierHost,
     DeviceFault,
     DeviceState,
     check_monotonic_time,
@@ -604,6 +605,13 @@ class _ActiveR1Job:
 # ---------------------------------------------------------------------------
 
 
+class _ConsumableSlot(SlotCapability):
+    """An empty format tuple normally permits every carrier. These bays accept none."""
+
+    def accepts_format(self, fmt: str) -> bool:
+        return False
+
+
 class _WorldSimReadyR1Base:
     """Common ``CarrierHost`` + ``CarrierSlotGuard`` + ``DualView`` + deadline base for Wave R1-Core."""
 
@@ -612,6 +620,7 @@ class _WorldSimReadyR1Base:
     SLOT_NAMES: tuple[str, ...] = ()
     ACCESS_FIELD: str = "door_open"
     ACCEPTED_FORMATS: tuple[str, ...] = ("microplate_96", "microplate_384", "deepwell_96", "pcr_plate_96")
+    _CONSUMABLE_SLOTS = frozenset({"tip_rack", "reservoir", "syringe_rack", "spool_bay"})
 
     def __init__(
         self,
@@ -662,17 +671,19 @@ class _WorldSimReadyR1Base:
             self.attach_to_world(world)
 
     def _build_slot_capabilities(self) -> dict[str, SlotCapability]:
-        return {
-            slot_id: SlotCapability(
-                slot_id=slot_id,
-                accepted_formats=self.ACCEPTED_FORMATS,
-                allow_while_running=False,
-                require_access_open=True,
-                access_field=self.ACCESS_FIELD,
-                allow_unload_while_faulted=False,
-            )
-            for slot_id in self.SLOT_NAMES
-        }
+        caps: dict[str, SlotCapability] = {}
+        for slot_id in self.SLOT_NAMES:
+            if slot_id in self._CONSUMABLE_SLOTS:
+                caps[slot_id] = _ConsumableSlot(
+                    slot_id, require_access_open=True, access_field=self.ACCESS_FIELD,
+                    allow_unload_while_faulted=False, description="Reserved for consumables only",
+                )
+            else:
+                caps[slot_id] = SlotCapability(
+                    slot_id, accepted_formats=self.ACCEPTED_FORMATS, require_access_open=True,
+                    access_field=self.ACCESS_FIELD, allow_unload_while_faulted=False,
+                )
+        return caps
 
     @property
     def device_id(self) -> str:
@@ -692,6 +703,14 @@ class _WorldSimReadyR1Base:
 
     def position_names(self) -> tuple[str, ...]:
         return self.SLOT_NAMES
+
+    def slot_capabilities(self) -> tuple[SlotCapability, ...]:
+        return tuple(self._capabilities[sid] for sid in self.SLOT_NAMES)
+
+    @property
+    def positions(self) -> Mapping[str, str | None]:
+        """Independent device latches, readable before LabWorld commits a handoff."""
+        return MappingProxyType(self._positions)
 
     def _require_world(self) -> LabWorld:
         if self._world is None:
@@ -762,7 +781,7 @@ class _WorldSimReadyR1Base:
     def _on_access_changed(self, *, open_state: bool) -> None:
         return
 
-    def check_load(self, slot_id: str, carrier: CarrierDescriptor) -> None:
+    def _check_load_guard(self, slot_id: str, carrier: CarrierDescriptor) -> None:
         cap = self._capabilities.get(slot_id)
         if cap is None:
             raise SimReadyR1AdapterError("InvalidParameter", f"{self._device_id} has no slot {slot_id!r}")
@@ -772,7 +791,7 @@ class _WorldSimReadyR1Base:
             err_id = exc.error_id if exc.error_id in SIMREADY_R1_DECLARED_ERRORS else "CommandRejected"
             raise SimReadyR1AdapterError(err_id, str(exc), fix=exc.fix) from exc
 
-    def check_unload(self, slot_id: str, carrier: CarrierDescriptor) -> None:
+    def _check_unload_guard(self, slot_id: str, carrier: CarrierDescriptor) -> None:
         cap = self._capabilities.get(slot_id)
         if cap is None:
             raise SimReadyR1AdapterError("InvalidParameter", f"{self._device_id} has no slot {slot_id!r}")
@@ -781,6 +800,52 @@ class _WorldSimReadyR1Base:
         except DeviceFault as exc:
             err_id = exc.error_id if exc.error_id in SIMREADY_R1_DECLARED_ERRORS else "CommandRejected"
             raise SimReadyR1AdapterError(err_id, str(exc), fix=exc.fix) from exc
+
+    def _check_slot_lid(self, slot_id: str) -> None:
+        """Additional module-specific interlock after the shared door or shield."""
+
+    def check_load(self, slot_id: str, carrier: CarrierDescriptor) -> None:
+        self._check_load_guard(slot_id, carrier)
+        self._check_slot_lid(slot_id)
+        if carrier.footprint != "sbs":
+            raise SimReadyR1AdapterError("WrongFormat", f"{self._device_id}.{slot_id} requires an SBS plate")
+        if self._positions[slot_id] is not None:
+            raise DeviceFault("PositionOccupied", f"{self._device_id}.{slot_id} is occupied", "unload first")
+
+    def check_unload(self, slot_id: str, carrier: CarrierDescriptor) -> None:
+        self._check_unload_guard(slot_id, carrier)
+        self._check_slot_lid(slot_id)
+        if self._positions[slot_id] != carrier.carrier_id:
+            raise DeviceFault("CarrierMissing", f"{self._device_id}.{slot_id} does not hold {carrier.carrier_id}")
+
+    def place(self, position: str, carrier: CarrierDescriptor | Carrier) -> str:
+        desc = CarrierDescriptor.from_carrier(carrier) if isinstance(carrier, Carrier) else carrier
+        if not isinstance(desc, CarrierDescriptor):
+            raise SimReadyR1AdapterError("InvalidParameter", "placement requires a carrier descriptor")
+        self.check_load(position, desc)
+        self.on_carrier_loaded(position, desc.carrier_id)
+        if self._positions[position] != desc.carrier_id:
+            raise SimReadyR1AdapterError("CommandRejected", f"{self._device_id}.{position} placement unconfirmed")
+        return desc.carrier_id
+
+    def remove(self, position: str) -> str:
+        if position not in self._positions:
+            raise SimReadyR1AdapterError("InvalidParameter", f"{self._device_id} has no slot {position!r}")
+        cid = self._positions[position]
+        if cid is None:
+            raise SimReadyR1AdapterError("SlotEmpty", f"{self._device_id}.{position} is empty")
+        # A failed initial placement can require rollback before the carrier is registered.
+        if self._state == "running" or self._active_job is not None:
+            raise SimReadyR1AdapterError("DeviceBusy", f"{self._device_id} is running")
+        if self._state == "faulted":
+            raise SimReadyR1AdapterError("DeviceFaulted", f"{self._device_id} is faulted")
+        if not self._access_open:
+            raise SimReadyR1AdapterError("DoorClosed", f"{self._device_id} access is closed")
+        self._check_slot_lid(position)
+        self.on_carrier_unloaded(position, cid)
+        if self._positions[position] is not None:
+            raise SimReadyR1AdapterError("CommandRejected", f"{self._device_id}.{position} removal unconfirmed")
+        return cid
 
     def on_carrier_loaded(self, slot_id: str, carrier_id: str) -> None:
         if slot_id not in self._positions:
@@ -1183,12 +1248,16 @@ class _WorldSimReadyLiquidBase(_WorldSimReadyR1Base):
             machine["b_rel"] = max(-bias_cap, min(bias_cap, float(machine["b_rel"])))
         return machine
 
-    def _slot_of_carrier(self, carrier_id: str) -> str | None:
-        world = self._require_world()
-        for sid in self.SLOT_NAMES:
-            if world.occupant((self._device_id, sid)) == carrier_id:
-                return sid
-        return None
+    def _allows_internal_liquid_access(self, slot_id: str, carrier_id: str) -> bool:
+        return (
+            not self._access_open
+            and self._state == "idle"
+            and self._active_job is None
+            and self._world is not None
+            and slot_id not in self._CONSUMABLE_SLOTS
+            and self._positions.get(slot_id) == carrier_id
+            and self._world.occupant((self._device_id, slot_id)) == carrier_id
+        )
 
     def reload_consumables(self, count: int | None = None) -> dict[str, Any]:
         """Replenish declared tip racks, positive-displacement syringes, or spool cartridge."""
@@ -1199,8 +1268,9 @@ class _WorldSimReadyLiquidBase(_WorldSimReadyR1Base):
         self._consumables_used = 0
         return self.inspect()
 
-    def transfer_batch(
-        self,
+    @classmethod
+    def plan_transfer_batch(
+        cls,
         transfers: Sequence[Any],
         *,
         liquid_class: str = "water",
@@ -1210,15 +1280,11 @@ class _WorldSimReadyLiquidBase(_WorldSimReadyR1Base):
         dispense_flow_ul_s: float | None = None,
         aspirate_height_mm: float = 1.0,
         dispense_height_mm: float = 1.0,
-        require_on_deck: bool = True,
-        label: str | None = None,
-    ) -> dict[str, Any]:
-        """Execute a multi-channel batch transfer via ``LabWorld.transfer_plate_batch``.
-
-        Strictly enforces front safety shield closure, vendor volume range, channel-parallel
-        timing, and declared consumable inventory without peeking at hidden well liquid volumes.
-        """
-        world = self._require_ready_for_job(require_closed=True)
+        device_id: str,
+        remaining: int | None,
+        carriers: Sequence[str | None] | None = None,
+    ) -> tuple[list[dict[str, Any]], dict[str, Any], int, int, float]:
+        """Validate nominal commands and compute a cost using public data only."""
         if not transfers or isinstance(transfers, (str, bytes)):
             raise SimReadyR1AdapterError("InvalidParameter", "transfers must be a non-empty sequence")
         if tip_policy not in ("new", "reuse"):
@@ -1240,8 +1306,8 @@ class _WorldSimReadyLiquidBase(_WorldSimReadyR1Base):
                 vol_ul = _require_in_range(
                     raw.get("volume_ul"),
                     name=f"transfers[{idx}].volume_ul",
-                    lo=self.MIN_VOLUME_UL,
-                    hi=self.MAX_VOLUME_UL,
+                    lo=cls.MIN_VOLUME_UL,
+                    hi=cls.MAX_VOLUME_UL,
                 )
                 step_liq = str(raw.get("liquid_class", liquid_class))
                 if step_liq not in lm.LIQUIDS:
@@ -1254,8 +1320,8 @@ class _WorldSimReadyLiquidBase(_WorldSimReadyR1Base):
                 vol_ul = _require_in_range(
                     raw[4],
                     name=f"transfers[{idx}][4]",
-                    lo=self.MIN_VOLUME_UL,
-                    hi=self.MAX_VOLUME_UL,
+                    lo=cls.MIN_VOLUME_UL,
+                    hi=cls.MAX_VOLUME_UL,
                 )
                 step_liq = liquid_class
             else:
@@ -1263,16 +1329,16 @@ class _WorldSimReadyLiquidBase(_WorldSimReadyR1Base):
                     "InvalidParameter",
                     f"transfers[{idx}] must be a 5-tuple or mapping",
                 )
-            if require_on_deck:
-                if self._slot_of_carrier(src_cid) is None:
+            if carriers is not None:
+                if src_cid not in carriers:
                     raise SimReadyR1AdapterError(
                         "SlotEmpty",
-                        f"Source carrier {src_cid!r} is not seated on {self._device_id} deck",
+                        f"Source carrier {src_cid!r} is not seated on {device_id} deck",
                     )
-                if self._slot_of_carrier(dst_cid) is None:
+                if dst_cid not in carriers:
                     raise SimReadyR1AdapterError(
                         "SlotEmpty",
-                        f"Destination carrier {dst_cid!r} is not seated on {self._device_id} deck",
+                        f"Destination carrier {dst_cid!r} is not seated on {device_id} deck",
                     )
             normalized.append(
                 {
@@ -1286,14 +1352,12 @@ class _WorldSimReadyLiquidBase(_WorldSimReadyR1Base):
             )
 
         n_transfers = len(normalized)
-        consumables_needed = n_transfers if tip_policy == "new" else min(n_transfers, self.CHANNELS)
-        if self._consumable_capacity is not None:
-            remaining = self._consumable_capacity - self._consumables_used
-            if consumables_needed > remaining:
-                raise SimReadyR1AdapterError(
-                    "ConsumableExhausted",
-                    f"{self._device_id} needs {consumables_needed} {self.CONSUMABLE_KIND} but only {remaining} remain",
-                )
+        consumables_needed = n_transfers if tip_policy == "new" else min(n_transfers, cls.CHANNELS)
+        if remaining is not None and consumables_needed > remaining:
+            raise SimReadyR1AdapterError(
+                "ConsumableExhausted",
+                f"{device_id} needs {consumables_needed} {cls.CONSUMABLE_KIND} but only {remaining} remain",
+            )
 
         preset_name = liquid_class if liquid_preset is None else str(liquid_preset)
         if preset_name not in lm.LIQUIDS:
@@ -1313,9 +1377,39 @@ class _WorldSimReadyLiquidBase(_WorldSimReadyR1Base):
         if dispense_flow_ul_s is not None:
             knobs["dispense_flow_ul_s"] = _require_in_range(dispense_flow_ul_s, name="dispense_flow_ul_s", lo=1.0, hi=300.0)
 
-        waves = ceil(n_transfers / float(self.CHANNELS))
+        waves = ceil(n_transfers / float(cls.CHANNELS))
         duration_s = round(waves * float(_param("simready_lh.cycle_overhead_s")), 4)
 
+        return normalized, knobs, consumables_needed, waves, duration_s
+
+    def transfer_batch(
+        self,
+        transfers: Sequence[Any],
+        *,
+        liquid_class: str = "water",
+        liquid_preset: str | None = None,
+        tip_policy: str = "new",
+        aspirate_flow_ul_s: float | None = None,
+        dispense_flow_ul_s: float | None = None,
+        aspirate_height_mm: float = 1.0,
+        dispense_height_mm: float = 1.0,
+        require_on_deck: bool = True,
+        label: str | None = None,
+    ) -> dict[str, Any]:
+        """Execute a multi-channel batch transfer via ``LabWorld.transfer_plate_batch``.
+
+        Strictly enforces front safety shield closure, vendor volume range, channel-parallel
+        timing, and declared consumable inventory without peeking at hidden well liquid volumes.
+        """
+        world = self._require_ready_for_job(require_closed=True)
+        normalized, knobs, consumables_needed, waves, duration_s = self.plan_transfer_batch(
+            transfers, liquid_class=liquid_class, liquid_preset=liquid_preset, tip_policy=tip_policy,
+            aspirate_flow_ul_s=aspirate_flow_ul_s, dispense_flow_ul_s=dispense_flow_ul_s,
+            aspirate_height_mm=aspirate_height_mm, dispense_height_mm=dispense_height_mm,
+            device_id=self._device_id, remaining=self._extra_public_fields()["consumable_remaining"],
+            carriers=tuple(world.occupant((self._device_id, slot)) for slot in self.SLOT_NAMES) if require_on_deck else None,
+        )
+        n_transfers, preset_name = len(normalized), knobs["liquid_class"]
         started_s = float(world.time_s)
         jid = self._next_job_id("transfer_batch")
 
@@ -1353,6 +1447,7 @@ class _WorldSimReadyLiquidBase(_WorldSimReadyR1Base):
         receipt = world.transfer_plate_batch(
             self._device_id,
             normalized,
+            _internal_host=self if isinstance(self, CarrierHost) else None,
             liquid_class=liquid_class,
             knobs=knobs,
             machine=self._machine_params,
@@ -2044,6 +2139,8 @@ class WorldInhecoScilaOdtcThermoshakeAdapter(_WorldSimReadyR1Base):
 
     ASSET_ID = "inheco_scila_odtc_thermoshake"
     DEFAULT_LABEL = "INHECO SCILA + ODTC + ThermoShake"
+    DEFAULT_CYCLE_SECONDS = 600.0
+    DEFAULT_SHAKE_SECONDS = 120.0
     SLOT_NAMES = ("odtc_block", "thermoshake", "scila_chamber")
     ACCESS_FIELD = "door_open"
     ACCEPTED_FORMATS = ("microplate_96", "microplate_384", "pcr_plate_96", "deepwell_96")
@@ -2089,6 +2186,12 @@ class WorldInhecoScilaOdtcThermoshakeAdapter(_WorldSimReadyR1Base):
     def _on_world_attached(self, world: LabWorld) -> None:
         register_culture_clock_hook(world, exist_ok=True)
 
+    def _check_slot_lid(self, slot_id: str) -> None:
+        if slot_id == "odtc_block" and self._odtc_lid_closed:
+            raise SimReadyR1AdapterError(
+                "DoorClosed", f"{self._device_id} ODTC lid is closed", "call open_odtc_lid first"
+            )
+
     def open_odtc_lid(self) -> dict[str, Any]:
         if self._state == "running" or self._active_job is not None:
             raise SimReadyR1AdapterError("DeviceBusy", f"Cannot move ODTC lid while {self._device_id} is running")
@@ -2107,7 +2210,7 @@ class WorldInhecoScilaOdtcThermoshakeAdapter(_WorldSimReadyR1Base):
         self,
         *,
         block_temperature_c: float = 95.0,
-        duration_s: float = 600.0,
+        duration_s: float = DEFAULT_CYCLE_SECONDS,
         cycles: int = 1,
         job_id: str | None = None,
     ) -> dict[str, Any]:
@@ -2164,7 +2267,7 @@ class WorldInhecoScilaOdtcThermoshakeAdapter(_WorldSimReadyR1Base):
         self,
         *,
         rpm: float = 1200.0,
-        duration_s: float = 120.0,
+        duration_s: float = DEFAULT_SHAKE_SECONDS,
         temperature_c: float | None = None,
         job_id: str | None = None,
     ) -> dict[str, Any]:
@@ -2647,6 +2750,22 @@ SIMREADY_R1_ADAPTER_CLASSES: Mapping[str, type[_WorldSimReadyR1Base]] = MappingP
 )
 
 
+class _LegacyR1Slots:
+    """Old layouts registered names only and never received CarrierHost callbacks."""
+
+    # The runtime protocol checks class methods. Hiding methods on an instance is insufficient.
+    place = remove = positions = slot_capabilities = None
+    _CONSUMABLE_SLOTS = frozenset()
+    check_load = _WorldSimReadyR1Base._check_load_guard
+    check_unload = _WorldSimReadyR1Base._check_unload_guard
+
+
+_LEGACY_R1_ADAPTER_CLASSES = {
+    asset: type(f"_Legacy{cls.__name__}", (_LegacyR1Slots, cls), {})
+    for asset, cls in SIMREADY_R1_ADAPTER_CLASSES.items()
+}
+
+
 def create_simready_r1_adapter(
     asset_id: str,
     *,
@@ -2655,11 +2774,14 @@ def create_simready_r1_adapter(
     seed: int = 0,
     ambient_c: float = 22.0,
     ambient_rh: float = 0.45,
+    legacy_slots: bool = False,
     **kwargs: Any,
 ) -> _WorldSimReadyR1Base:
     """Instantiate (and optionally attach) one of the 10 Wave R1-Core SimReady SBS adapters."""
     key = _check_nonempty_str(asset_id, name="asset_id")
-    cls = SIMREADY_R1_ADAPTER_CLASSES.get(key)
+    if type(legacy_slots) is not bool:
+        raise TypeError("legacy_slots must be a bool")
+    cls = (_LEGACY_R1_ADAPTER_CLASSES if legacy_slots else SIMREADY_R1_ADAPTER_CLASSES).get(key)
     if cls is None:
         raise ValueError(f"Unknown Wave R1-Core asset {key!r}; expected one of {ASSETS}")
     return cls(

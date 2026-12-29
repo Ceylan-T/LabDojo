@@ -111,6 +111,11 @@ from labdojo.simulator.unified_lab_clock import (
 )
 from labdojo.simulator.world_deadlines import DeadlineJob, seconds_to_us, us_to_seconds
 from labdojo.simulator.world_slots import SlotKey
+from labdojo.simulator.world_outflow_accounting import (
+    record_draw_outflow,
+    record_split_drain_outflows,
+    record_well_drain_outflow,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -475,12 +480,18 @@ def _draw_from_world_carrier(
     well_name: str,
     volume_ul: float,
     waste_ledger: dict[str, Any],
+    *,
+    device_id: str | None = None,
+    job_id: str | None = None,
+    kind: str = "sample_consumption",
+    target: str | None = None,
 ) -> dict[str, Any]:
     """Settle carrier on ``world.clock`` and draw ``volume_ul`` into waste/consumed accounting."""
     settled = world.clock.settle_wells(carrier.plate, (well_name,))
     well = settled.get(well_name)
     available = 0.0 if well is None else float(well.volume_ul) - float(well.droplet_ul)
     if well is None or available <= 0.0 or volume_ul > available + 1e-9:
+        world.clock.rollback_settlements(carrier.plate)
         raise BiophysicsWorldAdapterError(
             "SampleMissing",
             f"{carrier.id}:{well_name} lacks {volume_ul:.2f} uL (available {max(0.0, available):.2f} uL)",
@@ -491,10 +502,25 @@ def _draw_from_world_carrier(
     kept, taken = sample_state.split(well.components, frac)
     new_vol = max(float(well.droplet_ul), float(well.volume_ul) - actual_draw)
     new_dye = max(0.0, float(well.dye_nmol) * (1.0 - frac))
+    removed_vol = max(0.0, float(well.volume_ul) - new_vol)
+    removed_dye = max(0.0, float(well.dye_nmol) - new_dye)
     updated_well = replace(well, volume_ul=new_vol, dye_nmol=new_dye, components=kept)
     carrier.plate.wells[well_name] = updated_well
     world.clock.commit_settlements(carrier.plate, {well_name: (new_vol, 0.0)})
     _add_components_to_ledger(waste_ledger, taken)
+    if device_id is not None and job_id is not None:
+        record_draw_outflow(
+            world,
+            device_id=device_id,
+            job_id=job_id,
+            kind=kind,
+            carrier_id=carrier.id,
+            well_name=well_name,
+            target=target or f"{device_id}:waste",
+            volume_ul=removed_vol,
+            taken_components=taken,
+            dye_nmol=removed_dye,
+        )
     return dict(taken)
 
 
@@ -611,6 +637,10 @@ class WorldBiophysicsDeviceBase:
     @property
     def internal_carrier_ids(self) -> dict[str, str]:
         return dict(self._internal_carrier_ids)
+
+    def host_slot_occupant(self, position: str) -> str | None:
+        """Read the device latch. The public inspection uses the last committed world index."""
+        return self._host_occupants[position]
 
     def position_names(self) -> tuple[str, ...]:
         return tuple(self.SAMPLE_SLOTS.keys()) + tuple(self.INTERNAL_CONSUMABLE_SLOTS)
@@ -1112,7 +1142,17 @@ class WorldNanoDSFAdapter(WorldBiophysicsDeviceBase):
         self._engine.close_tray()
         # Consume capillary load (10 uL per well) cleanly into waste accounting.
         for wn in plan["wells"]:
-            _draw_from_world_carrier(world, carrier, wn, 10.0, self._waste_ledger)
+            _draw_from_world_carrier(
+                world,
+                carrier,
+                wn,
+                10.0,
+                self._waste_ledger,
+                device_id=self._device_id,
+                job_id=ctx.job_id,
+                kind="capillary_sample_consumption",
+                target=f"{self._device_id}:capillary_waste",
+            )
         public_readout = _copy_plain_public_value(readout, path=f"{ctx.job_id}.readout")
         self._public_meta["last_run"] = {
             "job_id": ctx.job_id,
@@ -1350,6 +1390,10 @@ class WorldSECAdapter(WorldBiophysicsDeviceBase):
                 plan["source_well"],
                 plan["sample_volume_ul"],
                 self._waste_ledger,
+                device_id=self._device_id,
+                job_id=ctx.job_id,
+                kind="sec_flow_through_waste",
+                target=f"{self._device_id}:waste",
             )
         public_readout = _copy_plain_public_value(readout, path=f"{ctx.job_id}.readout")
         self._public_meta["last_run"] = {
@@ -1588,6 +1632,7 @@ class WorldBiacoreT200Adapter(WorldBiophysicsDeviceBase):
             fc_well = world.clock.settle_wells(fc_carrier.plate, ("A1",))["A1"]
             ng_bound = gained * float(_p("spr.flow_cell_area_mm2")) * 1e-3 / float(_p("spr.ru_per_pg_mm2"))
             fc_prot = fc_well.components.get(PROTEIN)
+            bound_amt = 0.0
             if fc_prot is not None:
                 bound_amt = min(ng_bound, float(fc_prot.amount))
                 _add_components_to_ledger(self._chip_ledger, {PROTEIN: replace(fc_prot, amount=bound_amt)})
@@ -1597,6 +1642,19 @@ class WorldBiacoreT200Adapter(WorldBiophysicsDeviceBase):
             # Drain internal flow cell liquid after coupling pulse.
             fc_carrier.plate.wells["A1"] = replace(fc_well, volume_ul=0.0, dye_nmol=0.0, components=sample_state.EMPTY)
             world.clock.commit_settlements(fc_carrier.plate, {"A1": (0.0, 0.0)})
+            record_split_drain_outflows(
+                world,
+                device_id=self._device_id,
+                job_id=ctx.job_id,
+                carrier_id=fc_carrier_id,
+                well_name="A1",
+                well=fc_well,
+                retained_kind="surface_immobilization",
+                retained_target=f"{self._device_id}:flow_cell_{fc}_surface",
+                retained_components={PROTEIN: bound_amt} if bound_amt > 0.0 else None,
+                waste_kind="flow_through_waste",
+                waste_target=f"{self._device_id}:waste",
+            )
             activity = sample_types.active_protein(protein) / protein.amount * float(_p("spr.coupling_activity"))
             cell = self._chip[fc]
             total = cell["ligand_ru"] + gained
@@ -1640,7 +1698,17 @@ class WorldBiacoreT200Adapter(WorldBiophysicsDeviceBase):
             segs = [(baseline, baseline + contact, conc_actual)]
             signal = two_compartment(times, segs, ka, kd, rmax, kt)
             noisy = [v + self._rng.gauss(0.0, float(_p("spr.noise_ru"))) for v in signal]
-            _draw_from_world_carrier(world, rack, wn, plan["volume"], self._waste_ledger)
+            _draw_from_world_carrier(
+                world,
+                rack,
+                wn,
+                plan["volume"],
+                self._waste_ledger,
+                device_id=self._device_id,
+                job_id=ctx.job_id,
+                kind="kinetics_injection_waste",
+                target=f"{self._device_id}:waste",
+            )
             cycle_results.append(
                 {
                     "cycle": idx,
@@ -1724,21 +1792,42 @@ class WorldPeaqITCAdapter(WorldBiophysicsDeviceBase):
             )
         return slot_name, wn
 
-    def _drain_internal_consumables(self) -> None:
+    def _drain_internal_consumables(
+        self,
+        *,
+        job_id: str | None = None,
+        kind: str = "internal_cell_drain",
+    ) -> None:
         if self._world is None:
             return
+        resolved_job_id = job_id or (
+            self._active_job.job_id if self._active_job is not None else f"{self._device_id}-drain"
+        )
         for slot_name in self.INTERNAL_CONSUMABLE_SLOTS:
             carrier = self._world.carrier_at((self._device_id, slot_name))
             if carrier is None:
                 continue
             well = self._world.clock.settle_wells(carrier.plate, ("A1",)).get("A1")
-            if well is not None and (well.volume_ul > 0.0 or well.components):
+            if well is not None and (well.volume_ul > 0.0 or well.dye_nmol > 0.0 or well.components):
                 _add_components_to_ledger(self._waste_ledger, well.components)
                 carrier.plate.wells["A1"] = replace(well, volume_ul=0.0, dye_nmol=0.0, components=sample_state.EMPTY)
                 self._world.clock.commit_settlements(carrier.plate, {"A1": (0.0, 0.0)})
+                record_well_drain_outflow(
+                    self._world,
+                    device_id=self._device_id,
+                    job_id=resolved_job_id,
+                    kind=kind,
+                    carrier_id=carrier.id,
+                    well_name="A1",
+                    target=f"{self._device_id}:waste",
+                    well=well,
+                )
 
     def _on_job_cleanup(self, ctx: _ActiveBiophysicsJob, *, cancelled: bool) -> None:
-        self._drain_internal_consumables()
+        self._drain_internal_consumables(
+            job_id=ctx.job_id,
+            kind="cancel_drain" if cancelled else "fault_drain",
+        )
 
     def run_experiments(
         self,
@@ -1803,9 +1892,10 @@ class WorldPeaqITCAdapter(WorldBiophysicsDeviceBase):
         # Load the first experiment immediately into the LabWorld internal cell & syringe carriers
         # via world.transfer_liquid so single LineageLog and UnifiedLabClock thermal exposure track them!
         first = planned_rows[0]
+        planned_jid = job_id or f"{self._device_id}-run_experiments-{self._job_counter + 1}"
         cell_cid = self._internal_carrier_ids["internal_cell"]
         syr_cid = self._internal_carrier_ids["internal_syringe"]
-        self._drain_internal_consumables()
+        self._drain_internal_consumables(job_id=planned_jid, kind="pre_load_drain")
         world.transfer_liquid(
             first["cell_carrier_id"],
             first["cell_well"],
@@ -1821,6 +1911,10 @@ class WorldPeaqITCAdapter(WorldBiophysicsDeviceBase):
                 first["cell_well"],
                 cell_load - v0,
                 self._waste_ledger,
+                device_id=self._device_id,
+                job_id=planned_jid,
+                kind="cell_load_overfill_waste",
+                target=f"{self._device_id}:waste",
             )
         world.transfer_liquid(
             first["syringe_carrier_id"],
@@ -1837,6 +1931,10 @@ class WorldPeaqITCAdapter(WorldBiophysicsDeviceBase):
                 first["syringe_well"],
                 syr_load - vs,
                 self._waste_ledger,
+                device_id=self._device_id,
+                job_id=planned_jid,
+                kind="syringe_load_overfill_waste",
+                target=f"{self._device_id}:waste",
             )
 
         auto = float(_p("itc.automation_s"))
@@ -1860,7 +1958,7 @@ class WorldPeaqITCAdapter(WorldBiophysicsDeviceBase):
             duration_s=duration_s,
             plan={"rows": planned_rows, "volumes": volumes, "method": method},
             public_params={"row_count": len(planned_rows), "temperature": float(temperature)},
-            job_id=job_id,
+            job_id=planned_jid,
             slot_temps={
                 "internal_cell": float(temperature),
                 "internal_syringe": float(temperature),
@@ -1875,6 +1973,8 @@ class WorldPeaqITCAdapter(WorldBiophysicsDeviceBase):
         method: dict[str, Any],
         cell_carrier: Carrier,
         syr_carrier: Carrier,
+        *,
+        job_id: str | None = None,
     ) -> dict[str, Any]:
         world = self._require_world()
         temp_c = method["temperature"]
@@ -1915,7 +2015,17 @@ class WorldPeaqITCAdapter(WorldBiophysicsDeviceBase):
             heats_j.append(dh * formed_mol + dilution)
             inj_times.append(method["initial_delay"] + i * method["injection_spacing"])
             # Overflow equal volume out of calorimeter cell to waste ledger.
-            _draw_from_world_carrier(world, cell_carrier, "A1", vol, self._waste_ledger)
+            _draw_from_world_carrier(
+                world,
+                cell_carrier,
+                "A1",
+                vol,
+                self._waste_ledger,
+                device_id=self._device_id,
+                job_id=job_id,
+                kind="titration_overflow_waste",
+                target=f"{self._device_id}:waste",
+            )
 
         heats_ucal = [h / (CAL * 1e-6) + self._rng.gauss(0.0, 0.02) for h in heats_j]
         fit = None
@@ -1959,15 +2069,39 @@ class WorldPeaqITCAdapter(WorldBiophysicsDeviceBase):
         experiments: list[dict[str, Any]] = []
         for idx, row in enumerate(plan["rows"], 1):
             if idx > 1:
-                self._drain_internal_consumables()
+                self._drain_internal_consumables(job_id=ctx.job_id, kind="inter_experiment_drain")
                 world.transfer_liquid(row["cell_carrier_id"], row["cell_well"], cell_carrier.id, "A1", v0, instrument=self._device_id)
                 if cell_load > v0:
-                    _draw_from_world_carrier(world, self._confirmed_carrier(row["cell_slot"]), row["cell_well"], cell_load - v0, self._waste_ledger)
+                    _draw_from_world_carrier(
+                        world,
+                        self._confirmed_carrier(row["cell_slot"]),
+                        row["cell_well"],
+                        cell_load - v0,
+                        self._waste_ledger,
+                        device_id=self._device_id,
+                        job_id=ctx.job_id,
+                        kind="cell_load_overfill_waste",
+                        target=f"{self._device_id}:waste",
+                    )
                 world.transfer_liquid(row["syringe_carrier_id"], row["syringe_well"], syr_carrier.id, "A1", vs, instrument=self._device_id)
                 if syr_load > vs:
-                    _draw_from_world_carrier(world, self._confirmed_carrier(row["syringe_slot"]), row["syringe_well"], syr_load - vs, self._waste_ledger)
-            experiments.append(self._simulate_single_itc_experiment(idx, row, volumes, method, cell_carrier, syr_carrier))
-        self._drain_internal_consumables()
+                    _draw_from_world_carrier(
+                        world,
+                        self._confirmed_carrier(row["syringe_slot"]),
+                        row["syringe_well"],
+                        syr_load - vs,
+                        self._waste_ledger,
+                        device_id=self._device_id,
+                        job_id=ctx.job_id,
+                        kind="syringe_load_overfill_waste",
+                        target=f"{self._device_id}:waste",
+                    )
+            experiments.append(
+                self._simulate_single_itc_experiment(
+                    idx, row, volumes, method, cell_carrier, syr_carrier, job_id=ctx.job_id
+                )
+            )
+        self._drain_internal_consumables(job_id=ctx.job_id, kind="post_experiment_drain")
         return {"experiments": experiments}
 
 
@@ -2205,7 +2339,17 @@ class WorldMauriceAdapter(WorldBiophysicsDeviceBase):
             well = world.clock.view(plate.plate)[wn]
             item = well.components.get(PROTEIN)
             conc_ug_ml = item.amount / well.volume_ul if (item is not None and well.volume_ul > 0) else 0.0
-            _draw_from_world_carrier(world, plate, wn, load_ul, self._waste_ledger)
+            _draw_from_world_carrier(
+                world,
+                plate,
+                wn,
+                load_ul,
+                self._waste_ledger,
+                device_id=self._device_id,
+                job_id=ctx.job_id,
+                kind="cartridge_injection_consumption",
+                target=f"{self._device_id}:waste",
+            )
             cart_inj_num = len(cart_injections) + 1
             rec: dict[str, Any] = {
                 "injection": idx,

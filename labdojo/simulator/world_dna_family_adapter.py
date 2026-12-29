@@ -63,6 +63,10 @@ from labdojo.simulator.world_gridion_adapter import (
     attach_gridion_to_world,
 )
 from labdojo.simulator.world_slots import SlotKey
+from labdojo.simulator.world_outflow_accounting import (
+    record_draw_outflow,
+    record_external_inflow,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -210,11 +214,17 @@ def _draw_from_carrier(
     well_name: str,
     volume_ul: float,
     waste_ledger: dict[str, Any],
+    *,
+    device_id: str | None = None,
+    job_id: str | None = None,
+    kind: str = "sample_consumption",
+    target: str | None = None,
 ) -> dict[str, Any]:
     settled = world.clock.settle_wells(carrier.plate, (well_name,))
     well = settled.get(well_name)
     available = 0.0 if well is None else float(well.volume_ul) - float(well.droplet_ul)
     if well is None or available <= 0.0 or volume_ul > available + 1e-9:
+        world.clock.rollback_settlements(carrier.plate)
         raise DNAWorldAdapterError(
             "SampleMissing",
             f"{carrier.id}:{well_name} lacks {volume_ul:.2f} uL (available {max(0.0, available):.2f} uL)",
@@ -225,9 +235,24 @@ def _draw_from_carrier(
     kept, taken = sample_state.split(well.components, frac)
     new_vol = max(float(well.droplet_ul), float(well.volume_ul) - actual)
     new_dye = max(0.0, float(well.dye_nmol) * (1.0 - frac))
+    removed_vol = max(0.0, float(well.volume_ul) - new_vol)
+    removed_dye = max(0.0, float(well.dye_nmol) - new_dye)
     carrier.plate.wells[well_name] = replace(well, volume_ul=new_vol, dye_nmol=new_dye, components=kept)
     world.clock.commit_settlements(carrier.plate, {well_name: (new_vol, 0.0)})
     _add_to_ledger(waste_ledger, taken)
+    if device_id is not None and job_id is not None:
+        record_draw_outflow(
+            world,
+            device_id=device_id,
+            job_id=job_id,
+            kind=kind,
+            carrier_id=carrier.id,
+            well_name=well_name,
+            target=target or f"{device_id}:waste",
+            volume_ul=removed_vol,
+            taken_components=taken,
+            dye_nmol=removed_dye,
+        )
     return dict(taken)
 
 
@@ -326,6 +351,10 @@ class WorldDNADeviceBase:
 
     def _slot_spec_map(self) -> Mapping[str, tuple[str, ...]]:
         return self.SLOTS_SPEC
+
+    def host_slot_occupant(self, position: str) -> str | None:
+        """Read the device latch. The public inspection uses the last committed world index."""
+        return self._host_occupants[position]
 
     def position_names(self) -> tuple[str, ...]:
         return tuple(self._slot_spec_map().keys())
@@ -763,6 +792,7 @@ class WorldMerMade192EAdapter(WorldDNADeviceBase):
         scale_nmol = plan["scale_nmol"]
         well_reports: list[dict[str, Any]] = []
         commits: dict[str, tuple[float, float]] = {}
+        committed_inflows: list[tuple[str, float, Mapping[str, Any]]] = []
         for wn, seq in sorted(plan["orders"].items()):
             full_len_frac = (MERMADE_COUPLING_EFFICIENCY ** (len(seq) - 1)) * (1.0 + self._rng.gauss(0.0, 0.008))
             full_len_frac = max(0.1, min(0.995, full_len_frac))
@@ -791,8 +821,10 @@ class WorldMerMade192EAdapter(WorldDNADeviceBase):
                 merged_comps = sample_state.combine(existing.components, comp_map)
                 carrier.plate.wells[wn] = replace(existing, volume_ul=new_vol, components=merged_comps)
                 commits[wn] = (existing.volume_ul, elute_ul)
+                added_vol = max(0.0, float(new_vol) - float(existing.volume_ul))
             else:
                 carrier.plate.wells[wn] = Well(elute_ul, 0.0, components=comp_map, temperature_c=self._ambient_c)
+                added_vol = float(elute_ul)
             if world.lineage is not None:
                 sample_id = world.lineage.new_node(origin="station", label=f"mermade:{wn}:{len(seq)}nt")
                 world.lineage.place(sample_id, carrier.id, wn)
@@ -804,6 +836,7 @@ class WorldMerMade192EAdapter(WorldDNADeviceBase):
                     set_volume_ul=elute_ul,
                     params={"well": wn, "length_nt": len(seq)},
                 )
+            committed_inflows.append((wn, added_vol, comp_map))
             well_reports.append(
                 {
                     "well": wn,
@@ -814,6 +847,18 @@ class WorldMerMade192EAdapter(WorldDNADeviceBase):
             )
         if commits:
             world.clock.commit_settlements(carrier.plate, commits)
+        for wn, added_vol, comp_map in committed_inflows:
+            record_external_inflow(
+                world,
+                device_id=self._device_id,
+                job_id=ctx.job_id,
+                kind="synthesis_elution",
+                source=f"{self._device_id}:synthesizer_reagents",
+                carrier_id=carrier.id,
+                well_name=wn,
+                volume_ul=added_vol,
+                components=comp_map,
+            )
         self._public_meta["last_synthesis"] = {
             "job_id": ctx.job_id,
             "slot": plan["slot"],
@@ -931,7 +976,17 @@ class WorldAgilent5400Adapter(WorldDNADeviceBase):
         for wn in plan["wells"]:
             w = settled.get(wn)
             if w is not None and (w.volume_ul - w.droplet_ul) >= 2.0:
-                _draw_from_carrier(world, carrier, wn, 2.0, self._waste_ledger)
+                _draw_from_carrier(
+                    world,
+                    carrier,
+                    wn,
+                    2.0,
+                    self._waste_ledger,
+                    device_id=self._device_id,
+                    job_id=ctx.job_id,
+                    kind="capillary_injection_consumption",
+                    target=f"{self._device_id}:capillary_waste",
+                )
         self._public_meta["last_run"] = {"job_id": ctx.job_id, "method": plan["method"], "finished_s": settled_s}
         return {"readout": _copy_plain_public_value(raw, path=f"{ctx.job_id}.readout")}
 
@@ -1512,7 +1567,17 @@ class WorldMicrovolumeUVAdapter(WorldDNADeviceBase):
             self._engine.close_arm()
             w = settled.get(wn)
             if w is not None and (w.volume_ul - w.droplet_ul) >= MICROVOLUME_UV_DROPLET_UL:
-                _draw_from_carrier(world, carrier, wn, MICROVOLUME_UV_DROPLET_UL, self._waste_ledger)
+                _draw_from_carrier(
+                    world,
+                    carrier,
+                    wn,
+                    MICROVOLUME_UV_DROPLET_UL,
+                    self._waste_ledger,
+                    device_id=self._device_id,
+                    job_id=ctx.job_id,
+                    kind="pedestal_blank_consumption",
+                    target=f"{self._device_id}:pedestal_waste",
+                )
             self._public_meta["blanked"] = True
             return {"blank": _copy_plain_public_value(res, path=f"{ctx.job_id}.blank")}
 
@@ -1537,7 +1602,17 @@ class WorldMicrovolumeUVAdapter(WorldDNADeviceBase):
         for wn in plan["wells"]:
             w = settled.get(wn)
             if w is not None and (w.volume_ul - w.droplet_ul) >= MICROVOLUME_UV_DROPLET_UL:
-                _draw_from_carrier(world, carrier, wn, MICROVOLUME_UV_DROPLET_UL, self._waste_ledger)
+                _draw_from_carrier(
+                    world,
+                    carrier,
+                    wn,
+                    MICROVOLUME_UV_DROPLET_UL,
+                    self._waste_ledger,
+                    device_id=self._device_id,
+                    job_id=ctx.job_id,
+                    kind="pedestal_sample_consumption",
+                    target=f"{self._device_id}:pedestal_waste",
+                )
         self._public_meta["last_run"] = {"job_id": ctx.job_id, "wells": list(plan["wells"]), "finished_s": settled_s}
         return {"readout": _copy_plain_public_value(readout, path=f"{ctx.job_id}.readout")}
 

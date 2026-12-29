@@ -393,13 +393,21 @@ def public_unified_job(session: Any, job_id: str) -> dict[str, Any]:
     return public_reader_job(session, job.handle)
 
 
-def snapshot_reader_jobs(session: Any) -> dict[str, dict[str, Any]]:
+def snapshot_unified_jobs(session: Any) -> dict[str, dict[str, Any]]:
     if not _kp.any_unified_jobs_enabled(session):
         return {}
-    return {jid: public_unified_job(session, jid) for jid in session.jobs}
+    jobs = {jid: public_unified_job(session, jid) for jid in session.jobs}
+    if session.unified_session.world.material_version == 2:
+        from .unified_family_dispatch import family_job_status
+        for jid in (getattr(session, "unified_family_jobs", None) or {}):
+            jobs[jid] = family_job_status(session, jid)
+    return jobs
 
 
-def device_job_fields(session: Any, dev_id: str) -> tuple[str | None, list[str]]:
+def device_job_fields(session: Any, dev_id: str, jobs: Mapping[str, dict[str, Any]]) -> tuple[str | None, list[str]]:
+    if session.unified_session.world.material_version == 2:
+        ids = [jid for jid, view in jobs.items() if view["device"] == dev_id]
+        return next((jid for jid in ids if jobs[jid]["status"] == "running"), None), ids
     if not _kp.any_unified_jobs_enabled(session):
         return None, []
     adapter = session.unified_session.adapters.get(dev_id)
@@ -414,13 +422,7 @@ def device_job_fields(session: Any, dev_id: str) -> tuple[str | None, list[str]]
 
 
 def outstanding_running_jobs(session: Any) -> list[str]:
-    if not _kp.any_unified_jobs_enabled(session):
-        return []
-    out: list[str] = []
-    for jid in session.jobs:
-        if public_unified_job(session, jid)["status"] == "running":
-            out.append(jid)
-    return out
+    return [jid for jid, view in snapshot_unified_jobs(session).items() if view["status"] == "running"]
 
 
 def _require_live_job(session: Any, job_id: str) -> UnifiedBlankJob | _kp.UnifiedKbfJob:
@@ -474,7 +476,7 @@ def execute_live_status(session: Any, args: Mapping[str, Any], out: dict[str, An
         job = _require_live_job(session, args["job"])
         out.update(_job_envelope(job))
         return public_unified_job(session, job.handle)
-    return {"jobs": [public_unified_job(session, jid) for jid in session.jobs]}
+    return {"jobs": list(snapshot_unified_jobs(session).values())}
 
 
 def execute_live_wait(session: Any, args: Mapping[str, Any], out: dict[str, Any]) -> dict[str, Any]:
@@ -518,14 +520,13 @@ def execute_live_wait(session: Any, args: Mapping[str, Any], out: dict[str, Any]
     session.require_time_target(target_us)
     session.require_budget(price)
     session.charge(price)
-    running_before = {jid for jid in session.jobs if public_unified_job(session, jid)["status"] == "running"}
+    running_before = set(outstanding_running_jobs(session))
     if target_us > before_us:
         world.advance_to_us(target_us)
     session.sync_unified_time_us(world.time_us)
     finished = [
-        public_unified_job(session, jid)
-        for jid in session.jobs
-        if jid in running_before and public_unified_job(session, jid)["status"] != "running"
+        view for jid, view in snapshot_unified_jobs(session).items()
+        if jid in running_before and view["status"] != "running"
     ]
     return {"waited_s": clock_difference(world.time_us, before_us), "finished_jobs": finished}
 
@@ -692,6 +693,20 @@ def _next_dry_job_id(proj: Any, target: str) -> str:
 
 def settle_dry_due_jobs(proj: Any) -> list[dict[str, Any]]:
     finished: list[dict[str, Any]] = []
+    for dev in proj.state["devices"].values():
+        public = dev["public_state"]
+        end = public.get("active_deadline_s")
+        if (dev["asset"] == READER_ASSET_ID and dev["state"] == "running"
+                and not public.get("active_job_id") and end is not None and to_microseconds(end) <= proj.time_us):
+            dev["state"] = public["state"] = "idle"
+            public["active_deadline_s"] = None
+        # Projected R1 jobs have no live identifier. Live jobs settle below.
+        end = public.get("next_public_deadline_s")
+        if (end is not None and dev["state"] == "running" and not dev.get("active_job")
+                and "load_plate" in (dev.get("transport") or {}).get("routes_by_action", {})
+                and to_microseconds(end) <= proj.time_us):
+            dev["state"] = public["state"] = "idle"
+            public["next_public_deadline_s"] = None
     for jid, jview in proj.state.get("jobs", {}).items():
         if jview["status"] != "running":
             continue
@@ -708,6 +723,8 @@ def settle_dry_due_jobs(proj: Any) -> list[dict[str, Any]]:
             else:
                 dev["public_state"]["active_job_id"] = None
                 dev["public_state"]["active_deadline_s"] = None
+                if "load_plate" in (dev.get("transport") or {}).get("routes_by_action", {}):
+                    dev["public_state"]["next_public_deadline_s"] = None
             finished.append(deepcopy(jview))
     return finished
 
@@ -769,6 +786,11 @@ def dry_apply_status(proj: Any, args: Mapping[str, Any]) -> dict[str, Any]:
     return {"jobs": [deepcopy(jv) for jv in proj.state["jobs"].values()]}
 
 
+def _projected_family_job(proj: Any, view: Mapping[str, Any]) -> bool:
+    return (proj.state.get("material_version") == 2
+            and proj.state["devices"][view["device"]]["asset"] not in (READER_ASSET_ID, KBF_ASSET_ID))
+
+
 def dry_apply_wait(proj: Any, args: Mapping[str, Any]) -> dict[str, Any]:
     before_us = proj.time_us
     price = {"actions": int(proj.state.get("pricing", {}).get("wait_actions", 0))}
@@ -776,6 +798,7 @@ def dry_apply_wait(proj: Any, args: Mapping[str, Any]) -> dict[str, Any]:
         jview = proj.state["jobs"].get(args["job"])
         if jview is None:
             raise FrameworkError("InvalidCommandExecutionUUID", "Unknown job handle", "use status to list session jobs")
+        family_job = _projected_family_job(proj, jview)
         if jview["status"] == "running":
             planned_us = to_microseconds(jview["expected_finish_s"])
             target_us = min(planned_us, before_us + to_microseconds(args["max"])) if "max" in args else planned_us
@@ -787,6 +810,9 @@ def dry_apply_wait(proj: Any, args: Mapping[str, Any]) -> dict[str, Any]:
                 proj.advance_us(target_us - before_us)
         else:
             proj.charge(price)
+        if family_job:
+            return {"job": jview["job"], "device": jview["device"], "status": jview["status"],
+                    "time_s": proj.state["time_s"], "done": jview["status"] != "running"}
         if jview["status"] == "failed":
             if _kp.is_kbf_asset(proj.state["devices"][jview["device"]]):
                 raise _kp.kbf_fault_error(jview["device"])
@@ -813,6 +839,11 @@ def dry_apply_cancel(proj: Any, args: Mapping[str, Any]) -> dict[str, Any]:
         raise _exec_err("CommandRejected", f"Job {jview['job']} is already {jview['status']}", "only running jobs can be cancelled")
     now_s = to_seconds(proj.time_us)
     dev = proj.state["devices"][jview["device"]]
+    if _projected_family_job(proj, jview):
+        jview.update(status="cancelled", finished_s=now_s)
+        dev["active_job"] = None
+        dev["state"] = dev["public_state"]["state"] = "idle"
+        return {key: jview[key] for key in ("job", "device", "status")}
     if _kp.is_kbf_asset(dev):
         jview.update(status="cancelled", finished_s=now_s)
         dev["public_state"]["active_job"] = None
@@ -833,6 +864,11 @@ def dry_apply_result(proj: Any, args: Mapping[str, Any], *, in_batch: bool) -> d
     jview = proj.state["jobs"].get(args["job"])
     if jview is None:
         raise FrameworkError("InvalidCommandExecutionUUID", "Unknown job handle", "use status to list session jobs")
+    if _projected_family_job(proj, jview):
+        if jview["status"] == "running":
+            raise _exec_err("JobNotFinished", "Job is still running", "wait for completion")
+        # Validate availability only. Previews never fetch the device result.
+        return deepcopy(jview)
     if _kp.is_kbf_asset(proj.state["devices"][jview["device"]]):
         _kp.dry_apply_kbf_result(jview)
     st = jview["status"]

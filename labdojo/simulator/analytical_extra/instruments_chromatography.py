@@ -834,17 +834,25 @@ class ICPMS2030(OfficialStartMixin, ExtraDevice):
         taken = amounts(entry["taken"])
         gap = self.method["rinse_time"] + self.method["uptake_time"]
         acquisition = self.acquisition_s()
-        during = {}
+        during, released, waste, retained = {}, {}, {}, {}
         for name, mass in list(self._ledger["carryover"].items()):
             tau = _p("icp.mercury_memory_tau_s") if name == "element_Hg" else _p("icp.memory_tau_s")
             remain = mass * exp(-gap / tau)
             during[name] = remain * (1 - exp(-acquisition / tau))
             self._ledger["waste"][name] = self._ledger["waste"].get(name, 0.0) + mass - remain + during[name]
             self._ledger["carryover"][name] = remain - during[name]
+            released[name] = mass - remain + during[name]
+            waste[name] = released[name]
         for name, amount in taken.items():
             deposit = amount * _p("icp.memory_fraction") if name.startswith("element_") else 0.0
             self._ledger["carryover"][name] = self._ledger["carryover"].get(name, 0.0) + deposit
             self._ledger["waste"][name] = self._ledger["waste"].get(name, 0.0) + amount - deposit
+            waste[name] = waste.get(name, 0.0) + amount - deposit
+            retained[name] = deposit
+        if self._material_sink is not None:
+            self._record_material("carryover_release", f"{self.id}:carryover", f"{self.id}:{self._sample_path}",
+                                  components=released)
+            self._record_discharge(entry, waste, retained)
         entry["memory_ng"] = during
         return taken
 

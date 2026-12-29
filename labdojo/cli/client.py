@@ -28,7 +28,7 @@ _VALUE_GLOBAL_FLAGS = frozenset(("--request-id",))
 _BOOL_GLOBAL_FLAGS = frozenset(("--dry-run",))
 
 
-def _extract_json_flag(argv: list[str]) -> tuple[bool, list[str]]:
+def extract_json_flag(argv: list[str]) -> tuple[bool, list[str]]:
     """提取顶层 --json 输出开关，保留其余参数顺序不变。"""
     json_mode = False
     remaining: list[str] = []
@@ -47,6 +47,10 @@ def _extract_json_flag(argv: list[str]) -> tuple[bool, list[str]]:
             continue
         index += 1
     return json_mode, remaining
+
+
+# Compatibility for the SDK and standalone model pack.
+_extract_json_flag = extract_json_flag
 
 
 def _find_command_index(argv: list[str]) -> int | None:
@@ -186,7 +190,7 @@ def batch_file_error() -> Receipt:
     )
 
 
-def _local_failure(json_mode, exit_code, stderr, **fields):
+def local_failure(json_mode, exit_code, stderr, **fields):
     if json_mode:
         print(_local_receipt(exit_code, **fields).to_json())
     else:
@@ -194,9 +198,13 @@ def _local_failure(json_mode, exit_code, stderr, **fields):
     return exit_code
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(
+    argv: list[str] | None = None,
+    *,
+    local_connection: Callable[[], tuple[Path, str]] | None = None,
+) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
-    json_mode, forwarded = _extract_json_flag(raw_argv)
+    json_mode, forwarded = extract_json_flag(raw_argv)
 
     try:
         forwarded = rewrite_batch_argv(forwarded)
@@ -207,25 +215,28 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Cannot read batch file: {exc}", file=sys.stderr)
         return EXIT_VALIDATION_ERROR
 
-    socket_path = os.environ.get("LAB_SOCKET", "").strip()
-    token_file = os.environ.get("LAB_TOKEN_FILE", "").strip()
-    if not socket_path or not token_file:
-        message = "LAB_SOCKET and LAB_TOKEN_FILE must be set to reach the session service."
-        return _local_failure(json_mode, EXIT_COMMUNICATION_ERROR, message,
-                              error_id="MissingServiceConfiguration", parameter="connection",
-                              message=message, fix="set LAB_SOCKET and LAB_TOKEN_FILE")
+    if local_connection is not None and "LAB_SOCKET" not in os.environ and "LAB_TOKEN_FILE" not in os.environ:
+        socket_path, token = local_connection()
+    else:
+        socket_path = os.environ.get("LAB_SOCKET", "").strip()
+        token_file = os.environ.get("LAB_TOKEN_FILE", "").strip()
+        if not socket_path or not token_file:
+            message = "LAB_SOCKET and LAB_TOKEN_FILE must be set to reach the session service."
+            return local_failure(json_mode, EXIT_COMMUNICATION_ERROR, message,
+                                  error_id="MissingServiceConfiguration", parameter="connection",
+                                  message=message, fix="set LAB_SOCKET and LAB_TOKEN_FILE")
 
-    try:
-        token = read_token(token_file)
-    except (OSError, UnicodeDecodeError) as exc:
-        return _local_failure(json_mode, EXIT_COMMUNICATION_ERROR, f"Cannot read LAB_TOKEN_FILE: {exc}",
-                              error_id="TokenFileUnreadable", parameter="LAB_TOKEN_FILE",
-                              message="Cannot read LAB_TOKEN_FILE as UTF-8.", fix="provide a readable session token file")
+        try:
+            token = read_token(token_file)
+        except (OSError, UnicodeDecodeError):
+            return local_failure(json_mode, EXIT_COMMUNICATION_ERROR, "Cannot read LAB_TOKEN_FILE as UTF-8.",
+                                  error_id="TokenFileUnreadable", parameter="LAB_TOKEN_FILE",
+                                  message="Cannot read LAB_TOKEN_FILE as UTF-8.", fix="provide a readable session token file")
 
     try:
         receipt_dict, exit_code = send_request(socket_path, token, forwarded)
-    except (OSError, TimeoutError, ConnectionError, ValueError) as exc:
-        return _local_failure(json_mode, EXIT_COMMUNICATION_ERROR, f"Failed to communicate with session service: {exc}",
+    except (OSError, ValueError):
+        return local_failure(json_mode, EXIT_COMMUNICATION_ERROR, "Failed to communicate with session service.",
                               error_id="ServiceCommunicationFailed", message="Failed to communicate with session service.",
                               fix="check the session service and its connection settings")
 

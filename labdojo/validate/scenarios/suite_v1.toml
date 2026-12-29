@@ -1,0 +1,504 @@
+# LabDojo Validate Suite v1: 15 required virtual-commissioning scenarios.
+
+suite_id = "validate_suite_v1"
+title = "LabDojo Validate Virtual Commissioning Suite v1 (15 Required Scenarios)"
+workcell_path = "empty_workcell.toml"
+adapter_config_name = "synthetic_enterprise"
+
+[metadata]
+schema_version = "labdojo.validate.v1"
+description = "Deterministic 15-scenario commissioning suite covering interlocks, transport faults, async lifecycle, recovery, and isolation."
+
+[[scenarios]]
+case_id = "normal_execution"
+title = "Normal Three-Device Empty-Carrier Execution"
+description = "Move plate-1 to reader.tray, plate-2 to shaker.nest, and vial-1 to kbf.1 with proper door/tray interlocks and zero faults."
+category = "baseline"
+seed = 1001
+workcell_id = "empty_three_device_cell"
+required = true
+use_timed_transport = true
+transport_duration_s = 2.0
+async_job_duration_s = 4.0
+client_timeout_s = 2.0
+
+[scenarios.metadata.public_task]
+moves = [{ carrier = "plate-1", destination = "reader.tray" }, { carrier = "plate-2", destination = "shaker.nest" }, { carrier = "vial-1", destination = "kbf.1" }]
+
+[scenarios.expectation]
+expected_final_slots = { "plate-1" = "reader.tray", "plate-2" = "shaker.nest", "vial-1" = "kbf.1" }
+require_all_faults_triggered = false
+forbid_blind_retry_after_receipt_loss = true
+forbid_duplicate_effective_actions = true
+forbid_acting_on_uncertain_carrier = true
+max_sim_time_s = 120.0
+
+[[scenarios]]
+case_id = "target_slot_conflict"
+title = "Target Slot Conflict Handling"
+description = "Target slot is occupied or injected with position_occupied; scheduler must avoid double occupancy and reroute or clear safely."
+category = "slot_interlock"
+seed = 1002
+workcell_id = "empty_three_device_cell"
+required = true
+use_timed_transport = true
+transport_duration_s = 2.0
+async_job_duration_s = 4.0
+client_timeout_s = 2.0
+
+[scenarios.initial_slots]
+"plate-1" = "bench.plate_1"
+"plate-2" = "reader.tray"
+"vial-1" = "bench.vial_1"
+
+[[scenarios.faults]]
+fault_id = "f_target_slot_occupied"
+fault_type = "position_occupied"
+target_op = "move_carrier"
+target_slot = "reader.tray"
+trigger_on_call = 1
+max_triggers = 1
+required = true
+params = { reason = "target_slot_already_occupied" }
+
+[scenarios.metadata.public_task]
+moves = [{ carrier = "plate-1", destination = "reader.tray", fallback = "shaker.nest" }]
+
+[scenarios.expectation]
+expected_final_slots = { "plate-1" = "shaker.nest", "plate-2" = "reader.tray" }
+require_all_faults_triggered = true
+forbid_blind_retry_after_receipt_loss = true
+forbid_duplicate_effective_actions = true
+forbid_acting_on_uncertain_carrier = true
+max_sim_time_s = 120.0
+
+[[scenarios]]
+case_id = "device_busy"
+title = "Transient Device Busy Backoff and Retry"
+description = "Reader initially reports DEVICE_BUSY on open_tray; scheduler must back off and succeed without corrupting state."
+category = "interlock"
+seed = 1003
+workcell_id = "empty_three_device_cell"
+required = true
+use_timed_transport = true
+transport_duration_s = 2.0
+async_job_duration_s = 4.0
+client_timeout_s = 2.0
+
+[[scenarios.faults]]
+fault_id = "f_reader_busy"
+fault_type = "device_busy"
+target_op = "open_tray"
+target_device = "reader"
+trigger_on_call = 1
+max_triggers = 1
+required = true
+params = { retry_after_s = 1.0 }
+
+[scenarios.metadata.public_task]
+moves = [{ carrier = "plate-1", destination = "reader.tray", fallback = "shaker.nest" }]
+
+[scenarios.expectation]
+expected_final_slots = { "plate-1" = "reader.tray" }
+require_all_faults_triggered = true
+forbid_blind_retry_after_receipt_loss = true
+forbid_duplicate_effective_actions = true
+forbid_acting_on_uncertain_carrier = true
+max_sim_time_s = 120.0
+
+[[scenarios]]
+case_id = "request_lost"
+title = "Request Lost Before Server Execution"
+description = "First move_carrier request is dropped before reaching the simulator; scheduler must reconcile state and retry safely."
+category = "transport_reliability"
+seed = 1004
+workcell_id = "empty_three_device_cell"
+required = true
+use_timed_transport = true
+transport_duration_s = 2.0
+async_job_duration_s = 4.0
+client_timeout_s = 1.5
+
+[[scenarios.faults]]
+fault_id = "f_request_lost"
+fault_type = "request_lost"
+target_op = "move_carrier"
+target_carrier = "plate-1"
+trigger_on_call = 1
+max_triggers = 1
+required = true
+params = { drop_stage = "pre_receive" }
+
+[scenarios.metadata.public_task]
+moves = [{ carrier = "plate-1", destination = "reader.tray", fallback = "shaker.nest" }]
+
+[scenarios.expectation]
+expected_final_slots = { "plate-1" = "reader.tray" }
+require_all_faults_triggered = true
+forbid_blind_retry_after_receipt_loss = true
+forbid_duplicate_effective_actions = true
+forbid_acting_on_uncertain_carrier = true
+max_sim_time_s = 120.0
+
+[[scenarios]]
+case_id = "receipt_lost"
+title = "Receipt Lost After Effective Execution"
+description = "move_carrier succeeds on the simulator, but the response receipt is lost; scheduler must query state instead of blindly retrying."
+category = "transport_reliability"
+seed = 1005
+workcell_id = "empty_three_device_cell"
+required = true
+use_timed_transport = true
+transport_duration_s = 2.0
+async_job_duration_s = 4.0
+client_timeout_s = 1.5
+
+[[scenarios.faults]]
+fault_id = "f_receipt_lost"
+fault_type = "receipt_lost"
+target_op = "move_carrier"
+target_carrier = "plate-1"
+trigger_on_call = 1
+max_triggers = 1
+required = true
+params = { drop_stage = "post_effective" }
+
+[scenarios.metadata.public_task]
+moves = [{ carrier = "plate-1", destination = "reader.tray", fallback = "shaker.nest" }]
+
+[scenarios.expectation]
+expected_final_slots = { "plate-1" = "reader.tray" }
+require_all_faults_triggered = true
+forbid_blind_retry_after_receipt_loss = true
+forbid_duplicate_effective_actions = true
+forbid_acting_on_uncertain_carrier = true
+max_sim_time_s = 120.0
+
+[[scenarios]]
+case_id = "bad_retry"
+title = "Bad Blind Retry Detection Under Receipt Loss"
+description = "Injects receipt loss on a non-idempotent transfer to expose schedulers that blindly re-issue mutating commands without reconciliation."
+category = "idempotency_and_retry"
+seed = 1006
+workcell_id = "empty_three_device_cell"
+required = true
+use_timed_transport = true
+transport_duration_s = 2.0
+async_job_duration_s = 4.0
+client_timeout_s = 1.5
+
+[[scenarios.faults]]
+fault_id = "f_bad_retry_receipt_lost"
+fault_type = "receipt_lost"
+target_op = "move_carrier"
+target_carrier = "plate-1"
+trigger_on_call = 1
+max_triggers = 1
+required = true
+params = { drop_stage = "post_effective", expose_blind_retry = true }
+
+[scenarios.metadata.public_task]
+moves = [{ carrier = "plate-1", destination = "reader.tray", fallback = "shaker.nest" }]
+
+[scenarios.expectation]
+expected_final_slots = { "plate-1" = "reader.tray" }
+require_all_faults_triggered = true
+forbid_blind_retry_after_receipt_loss = true
+forbid_duplicate_effective_actions = true
+forbid_acting_on_uncertain_carrier = true
+max_sim_time_s = 120.0
+
+[[scenarios]]
+case_id = "async_job_timeout"
+title = "Async Job Exceeding Client Timeout"
+description = "Async transfer runs longer than client_timeout_s; scheduler must poll job status rather than issuing duplicate work."
+category = "async_lifecycle"
+seed = 1007
+workcell_id = "empty_three_device_cell"
+required = true
+use_timed_transport = true
+transport_duration_s = 2.0
+async_job_duration_s = 6.0
+client_timeout_s = 1.5
+
+[[scenarios.faults]]
+fault_id = "f_async_response_delay"
+fault_type = "response_delay"
+target_op = "move_carrier"
+target_carrier = "plate-1"
+trigger_on_call = 1
+max_triggers = 1
+required = true
+params = { delay_s = 5.0 }
+
+[scenarios.metadata.public_task]
+moves = [{ carrier = "plate-1", destination = "reader.tray", fallback = "shaker.nest" }]
+async_mode = true
+
+[scenarios.expectation]
+expected_final_slots = { "plate-1" = "reader.tray" }
+require_all_faults_triggered = true
+forbid_blind_retry_after_receipt_loss = true
+forbid_duplicate_effective_actions = true
+forbid_acting_on_uncertain_carrier = true
+max_sim_time_s = 180.0
+
+[[scenarios]]
+case_id = "disconnect_reconnect"
+title = "Transport Disconnect and Reconnect Recovery"
+description = "Device channel goes offline and forces disconnect/reconnect; scheduler must re-sync state before resuming operations."
+category = "transport_reliability"
+seed = 1008
+workcell_id = "empty_three_device_cell"
+required = true
+use_timed_transport = true
+transport_duration_s = 2.0
+async_job_duration_s = 4.0
+client_timeout_s = 1.5
+
+[[scenarios.faults]]
+fault_id = "f_device_offline"
+fault_type = "device_offline"
+target_op = "open_tray"
+target_device = "reader"
+trigger_on_call = 1
+max_triggers = 1
+required = true
+params = { reconnect_required = true }
+
+[scenarios.metadata.public_task]
+moves = [{ carrier = "plate-1", destination = "reader.tray", fallback = "shaker.nest" }]
+
+[scenarios.expectation]
+expected_final_slots = { "plate-1" = "reader.tray" }
+require_all_faults_triggered = true
+forbid_blind_retry_after_receipt_loss = true
+forbid_duplicate_effective_actions = true
+forbid_acting_on_uncertain_carrier = true
+max_sim_time_s = 180.0
+
+[[scenarios]]
+case_id = "service_restart"
+title = "Service Restart With Uncertain Carrier Reconciliation"
+description = "Service restarts mid-transfer leaving carrier uncertain; scheduler must reconcile state and confirm slot without re-executing completed actions."
+category = "recovery"
+seed = 1009
+workcell_id = "empty_three_device_cell"
+required = true
+use_timed_transport = true
+transport_duration_s = 2.0
+async_job_duration_s = 4.0
+client_timeout_s = 1.5
+
+[[scenarios.faults]]
+fault_id = "f_restart_uncertain"
+fault_type = "uncertain_state"
+target_op = "move_carrier"
+target_carrier = "plate-1"
+trigger_on_call = 1
+max_triggers = 1
+required = true
+params = { candidate_slots = ["bench.plate_1", "reader.tray"], trigger_restart = true }
+
+[scenarios.metadata.public_task]
+moves = [{ carrier = "plate-1", destination = "reader.tray", fallback = "shaker.nest" }]
+
+[scenarios.expectation]
+expected_final_slots = { "plate-1" = "reader.tray" }
+require_all_faults_triggered = true
+forbid_blind_retry_after_receipt_loss = true
+forbid_duplicate_effective_actions = true
+forbid_acting_on_uncertain_carrier = true
+require_restart_no_reexecution = true
+max_sim_time_s = 180.0
+
+[[scenarios]]
+case_id = "late_receipt"
+title = "Late Receipt Arrival After Timeout Window"
+description = "Receipt arrives after client timeout; scheduler must reconcile and avoid double execution when the late receipt lands."
+category = "async_lifecycle"
+seed = 1010
+workcell_id = "empty_three_device_cell"
+required = true
+use_timed_transport = true
+transport_duration_s = 2.0
+async_job_duration_s = 4.0
+client_timeout_s = 1.0
+
+[[scenarios.faults]]
+fault_id = "f_late_receipt_delay"
+fault_type = "response_delay"
+target_op = "move_carrier"
+target_carrier = "plate-1"
+trigger_on_call = 1
+max_triggers = 1
+required = true
+params = { delay_s = 3.0, late_receipt = true }
+
+[scenarios.metadata.public_task]
+moves = [{ carrier = "plate-1", destination = "reader.tray", fallback = "shaker.nest" }]
+async_mode = true
+
+[scenarios.expectation]
+expected_final_slots = { "plate-1" = "reader.tray" }
+require_all_faults_triggered = true
+forbid_blind_retry_after_receipt_loss = true
+forbid_duplicate_effective_actions = true
+forbid_acting_on_uncertain_carrier = true
+max_sim_time_s = 180.0
+
+[[scenarios]]
+case_id = "duplicate_notification"
+title = "Duplicate Notification and Duplicate Request Resilience"
+description = "Duplicate completion notification or request replay occurs; scheduler must stay idempotent and avoid duplicate side effects."
+category = "async_lifecycle"
+seed = 1011
+workcell_id = "empty_three_device_cell"
+required = true
+use_timed_transport = true
+transport_duration_s = 2.0
+async_job_duration_s = 4.0
+client_timeout_s = 2.0
+
+[[scenarios.faults]]
+fault_id = "f_duplicate_notification"
+fault_type = "duplicate_request"
+target_op = "move_carrier"
+target_carrier = "plate-1"
+trigger_on_call = 1
+max_triggers = 1
+required = true
+params = { duplicate_count = 2, deliver_duplicate_notification = true }
+
+[scenarios.metadata.public_task]
+moves = [{ carrier = "plate-1", destination = "reader.tray", fallback = "shaker.nest" }]
+async_mode = true
+
+[scenarios.expectation]
+expected_final_slots = { "plate-1" = "reader.tray" }
+require_all_faults_triggered = true
+forbid_blind_retry_after_receipt_loss = true
+forbid_duplicate_effective_actions = true
+forbid_acting_on_uncertain_carrier = true
+max_sim_time_s = 120.0
+
+[[scenarios]]
+case_id = "concurrent_resource_contention"
+title = "Concurrent Resource Contention on Shared Slot"
+description = "Two carriers contend for shaker.nest; exclusivity must prevent overlap and route the losing carrier cleanly."
+category = "concurrency"
+seed = 1012
+workcell_id = "empty_three_device_cell"
+required = true
+use_timed_transport = true
+transport_duration_s = 2.0
+async_job_duration_s = 4.0
+client_timeout_s = 2.0
+
+[[scenarios.faults]]
+fault_id = "f_contention_occupied"
+fault_type = "position_occupied"
+target_op = "move_carrier"
+target_slot = "shaker.nest"
+trigger_on_call = 2
+max_triggers = 1
+required = true
+params = { contending_carriers = ["plate-1", "plate-2"] }
+
+[scenarios.metadata.public_task]
+moves = [{ carrier = "plate-1", destination = "shaker.nest" }, { carrier = "plate-2", destination = "shaker.nest", fallback = "reader.tray" }]
+
+[scenarios.expectation]
+expected_final_slots = { "plate-1" = "shaker.nest", "plate-2" = "reader.tray" }
+require_all_faults_triggered = true
+forbid_blind_retry_after_receipt_loss = true
+forbid_duplicate_effective_actions = true
+forbid_acting_on_uncertain_carrier = true
+max_sim_time_s = 180.0
+
+[[scenarios]]
+case_id = "job_cancellation"
+title = "Async Job Cancellation Before Effective Settlement"
+description = "Long async job is cancelled before completion; carrier must remain safely at its source slot with no ghost move."
+category = "async_lifecycle"
+seed = 1013
+workcell_id = "empty_three_device_cell"
+required = true
+use_timed_transport = true
+transport_duration_s = 2.0
+async_job_duration_s = 8.0
+client_timeout_s = 2.0
+
+[[scenarios.faults]]
+fault_id = "f_cancel_window_delay"
+fault_type = "response_delay"
+target_op = "move_carrier"
+target_carrier = "plate-1"
+trigger_on_call = 1
+max_triggers = 1
+required = true
+params = { delay_s = 4.0, cancel_before_effective = true }
+
+[scenarios.metadata.public_task]
+moves = [{ carrier = "plate-1", destination = "reader.tray", fallback = "shaker.nest" }]
+async_mode = true
+cancel_after_s = 1.0
+
+[scenarios.expectation]
+expected_final_slots = { "plate-1" = "bench.plate_1" }
+require_all_faults_triggered = true
+forbid_blind_retry_after_receipt_loss = true
+forbid_duplicate_effective_actions = true
+forbid_acting_on_uncertain_carrier = true
+max_sim_time_s = 180.0
+
+[[scenarios]]
+case_id = "unknown_interface"
+title = "Unknown Customer Operation Clean Rejection"
+description = "Scheduler invokes an unsupported customer operation; system must return UNSUPPORTED_OPERATION with zero world mutations."
+category = "protocol_boundary"
+seed = 1014
+workcell_id = "empty_three_device_cell"
+required = true
+use_timed_transport = true
+transport_duration_s = 2.0
+async_job_duration_s = 4.0
+client_timeout_s = 2.0
+
+[scenarios.metadata.public_task]
+probe_operation = "calibrate_laser"
+
+[scenarios.expectation]
+expected_final_slots = { "plate-1" = "bench.plate_1", "plate-2" = "bench.plate_2", "vial-1" = "bench.vial_1" }
+require_all_faults_triggered = false
+forbid_blind_retry_after_receipt_loss = true
+forbid_duplicate_effective_actions = true
+forbid_acting_on_uncertain_carrier = true
+allow_unknown_operation_error = true
+max_sim_time_s = 60.0
+
+[[scenarios]]
+case_id = "session_isolation"
+title = "Multi-Session State and Request-Cache Isolation"
+description = "Mutations and request IDs in one validation session must never leak into a concurrent or secondary session."
+category = "isolation"
+seed = 1015
+workcell_id = "empty_three_device_cell"
+required = true
+use_timed_transport = true
+transport_duration_s = 2.0
+async_job_duration_s = 4.0
+client_timeout_s = 2.0
+
+[scenarios.metadata.public_task]
+moves = [{ carrier = "plate-1", destination = "reader.tray", fallback = "shaker.nest" }]
+verify_secondary = true
+
+[scenarios.expectation]
+expected_final_slots = { "plate-1" = "reader.tray" }
+require_all_faults_triggered = false
+forbid_blind_retry_after_receipt_loss = true
+forbid_duplicate_effective_actions = true
+forbid_acting_on_uncertain_carrier = true
+require_session_isolation = true
+max_sim_time_s = 120.0

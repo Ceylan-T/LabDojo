@@ -66,6 +66,58 @@ class TrainEnvironmentTests(unittest.TestCase):
                         "reward": 1, "score": 1, "strict_pass": True, "status": "submitted",
                     })
 
+    @patch("labdojo.evalkit.engine.now_ms", return_value=100_000)
+    def test_native_labworld_shares_eval_receipts_and_rejects_resigned_records(self, _clock):
+        from labdojo.train.traces import training_sample
+
+        spec = EpisodeSpec("labworld-transfer", 11, "zh")
+        initial = self.env.reset(spec)
+        self.assertTrue({"world", "identity", "carrier_ports", "state", "journal"}.isdisjoint(initial))
+        direct = Trial(_example(spec.task), seed=spec.seed, lang=spec.lang)
+        self.addCleanup(direct.close)
+        self.assertEqual(initial, direct.view())
+        for i in range(3):
+            decision = driver.reference(direct)
+            key = f"action.{i}"
+            step = self.env.step(decision, request_id=key)
+            self.assertEqual(step, self.env.step(decision, request_id=key))
+            self.assertEqual(step.receipt, direct.request(driver.request(decision, key)))
+            self.assertEqual(step.view, direct.view())
+        self.assertTrue(step.terminated)
+        record = self.env.finish()
+        self.assertEqual(record["journal"], direct.journal)
+        self.assertEqual(verify_reward(record, spec)["reward"], 1)
+        sample = training_sample(record, spec, "group", "episode")
+        self.assertEqual((len(sample["turns"]), sample["reward"]), (3, 1))
+        self.assertTrue({"world", "identity", "state", "journal"}.isdisjoint(sample["initial"]))
+        forged = clone(record)
+        for rows in (forged["journal"], forged["training"]["turns"]):
+            rows[1]["receipt"]["event"]["cost"]["moves"] = 0
+        with self.assertRaisesRegex(ValueError, "replayed trial differs"):
+            verify_reward(_resign(forged), spec)
+        forged = clone(record)
+        forged["files"]["task.py"] += "\nraise AssertionError('untrusted')"
+        with self.assertRaisesRegex(ValueError, "selected built-in task"):
+            verify_reward(_resign(forged), spec)
+
+    def test_native_inventory_cursor_is_bound_to_the_recorded_episode(self):
+        from labdojo.train.traces import training_sample
+
+        spec = EpisodeSpec("labworld-transfer", 11)
+        self.env.reset(spec)
+        query = {"command": "list", "limit": 1}
+        first = self.env.step({"action": query})
+        page = first.receipt["event"]["observation"]["page"]
+        self.assertTrue(page["has_more"])
+        follow = {"action": {**query, "cursor": page["next_cursor"]}}
+        second = self.env.step(follow)
+        self.assertEqual(second.receipt["event"]["observation"]["page"]["offset"], 1)
+        self.env.step({"submit": {}})
+        sample = training_sample(self.env.finish(), spec, "group", "episode")
+        self.assertEqual(sample["turns"][2]["previous"], second.receipt)
+        self.env.reset(spec)
+        self.assertFalse(self.env.step(follow).receipt["ok"])
+
     @patch("labdojo.evalkit.engine.now_ms", return_value=10)
     def test_rejection_retry_and_reset(self, _clock):
         self.env.reset(self.spec)

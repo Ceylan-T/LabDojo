@@ -351,13 +351,38 @@ const carrierLabels = {
 };
 const publicReplays = new Map([...document.querySelectorAll("a[data-public-replay]")]
   .map(link => [link.dataset.replay, link.querySelector("b")]));
-const isPublicReplay = route => route?.view === "replay" && publicReplays.has(route.id);
-let archiveFrame = null;
+const isTrajectory = route => route?.view === "replay" && route.id === "trajectory";
+const inFrame = route => isTrajectory(route) || (route?.view === "replay" && publicReplays.has(route.id));
+let archiveFrame = null, trajectoryFrame = null;
 
 function syncArchive() {
   if (!archiveFrame) return;
-  archiveFrame.title = publicReplays.get(staged.id).textContent;
+  archiveFrame.title = isTrajectory(staged) ? localize("Agent 轨迹") : publicReplays.get(staged.id).textContent;
   archiveFrame.contentWindow?.setReplayLanguage?.(isEnglish() ? "en" : "zh");
+}
+
+// Keep a single in-memory viewer while changing tabs. No file contents go to the panel server.
+function showTrajectory() {
+  if (!trajectoryFrame) {
+    trajectoryFrame = document.createElement("iframe");
+    trajectoryFrame.id = "trajectory-frame";
+    trajectoryFrame.src = "./trajectory.html?embed=1&lang=" + (isEnglish() ? "en" : "zh");
+    trajectoryFrame.addEventListener("load", () => {
+      if (archiveFrame === trajectoryFrame) syncArchive();
+    });
+    document.body.append(trajectoryFrame);
+  }
+  trajectoryFrame.hidden = false;
+  archiveFrame = trajectoryFrame;
+  syncArchive();
+}
+
+for (const type of ["dragover", "drop"]) {
+  document.addEventListener(type, event => {
+    if (!trajectoryFrame || trajectoryFrame.hidden || !event.dataTransfer?.types.includes("Files")) return;
+    event.preventDefault();
+    if (type === "drop") trajectoryFrame.contentWindow?.importTraceFiles?.([...event.dataTransfer.files]);
+  });
 }
 
 // ---------------------------------------------------------------- routes
@@ -373,6 +398,7 @@ function parseRoute(search) {
   if (rawView === "replay") {
     const id = query.get("id");
     if (!id) return { view: "replay" };
+    if (id === "trajectory") return { view: "replay", id };
     return {
       view: "replay", id: replayOwner.has(id) ? id : "pipeline",
       from: query.get("from") === "lab" && replayOwner.has(id) ? "lab" : undefined,
@@ -640,9 +666,12 @@ async function open(next) {
   const keepWorkcellView = staged?.view === "demo" && next.view === "demo"
     && staged.id === next.id && next.id === "protein-pipeline";
   const g = ++gen;
-  archiveFrame?.remove();
+  if (archiveFrame && archiveFrame === trajectoryFrame) {
+    archiveFrame.contentWindow?.pauseTrajectory?.();
+    archiveFrame.hidden = true;
+  } else archiveFrame?.remove();
   archiveFrame = null;
-  document.body.toggleAttribute("data-archive", isPublicReplay(next));
+  document.body.toggleAttribute("data-archive", inFrame(next));
   staged = next;
   stagedKey = key;
   recording = null;
@@ -667,11 +696,16 @@ async function open(next) {
   document.body.toggleAttribute("data-hall", isWorkcell(staged) && WORKCELLS[staged.id].kind === "hall");
   if (staged.view === "world") document.body.dataset.worldView = "true";
   else delete document.body.dataset.worldView;
-  byId("detail").hidden = staged.view === "overview" || isWorkcell(staged) || isPublicReplay(staged);
+  byId("detail").hidden = staged.view === "overview" || isWorkcell(staged) || inFrame(staged);
   resetSheet();
   if (next.fallbackNotice) showError({ message: next.fallbackNotice }, { routeNotice: true });
   renderCard();
-  if (isPublicReplay(staged)) {
+  if (isTrajectory(staged)) {
+    showTrajectory();
+    updateInsets();
+    return;
+  }
+  if (inFrame(staged)) {
     // Isolate the recorded timeline, URL state and WebGL resources from the live scene.
     archiveFrame = document.createElement("iframe");
     archiveFrame.id = "archive-frame";

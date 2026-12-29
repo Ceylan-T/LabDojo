@@ -4,16 +4,24 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 import hashlib
 import json
+from typing import TYPE_CHECKING
 
+from labdojo.evalkit import task as eval_task
 from labdojo.simulator import theta
 
+if TYPE_CHECKING:
+    from labdojo.evalkit.world.spec import Task as WorldTask
+
 SUPPORTED_TASKS: tuple[str, ...] = (
-    "balance",
-    "queue",
-    "reader",
-    "colorimeter",
-    "dispatch",
+    "balance", "queue", "reader", "colorimeter", "dispatch", eval_task.LABWORLD_TASK_ID,
 )
+
+
+def supported_tasks() -> tuple[str, ...]:
+    """A new Eval exercise needs explicit review before it becomes a training task."""
+    return SUPPORTED_TASKS
+
+
 ALLOWED_SPLITS: tuple[str, ...] = ("dev", "public")
 MIN_GROUP_SIZE: int = 2
 
@@ -56,11 +64,15 @@ def _validate_non_empty_str(value: object, name: str) -> str:
 
 
 def _validate_task(task: object) -> str:
+    allowed = supported_tasks()
     if not isinstance(task, str):
-        raise ValueError(f"task must be one of {SUPPORTED_TASKS}, got {task!r}")
+        from .world import validated_task
+
+        frozen = validated_task(task)
+        return f"world:{frozen.info['id']}:{eval_task.digest(frozen.files)}"
     canon = str.__str__(task)
-    if canon not in SUPPORTED_TASKS:
-        raise ValueError(f"unsupported task {task!r}; expected one of {SUPPORTED_TASKS}")
+    if canon not in allowed:
+        raise ValueError(f"unsupported task {task!r}; expected one of {allowed}")
     return canon
 
 
@@ -108,7 +120,7 @@ def _stable_digest(kind: str, payload: tuple[object, ...]) -> bytes:
 def sample_groups(
     seeds: Iterable[int],
     *,
-    task: str,
+    task: "str | WorldTask",
     group_size: int,
     sampling_seed: int = 0,
     policy_version: str = "v1",
@@ -218,4 +230,5 @@ __all__ = [
     "SUPPORTED_TASKS",
     "assert_disjoint",
     "sample_groups",
+    "supported_tasks",
 ]

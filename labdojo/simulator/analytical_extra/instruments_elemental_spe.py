@@ -43,6 +43,8 @@ class VarioELCube(OfficialStartMixin, ExtraDevice):
     """Flash combustion in O2, reduction on copper, purge-and-trap release of N2, CO2, H2O and SO2, TCD."""
 
     key = "elementar_varioel"
+    _sample_path = "combustion_tube"
+    _sample_draw_kind = "combustion_charge"
     x_name = "mass_mg"
     OFFICIAL_IMMEDIATE = ()
     OFFICIAL_START = ("run_blank_conditioning",)
@@ -371,6 +373,9 @@ class TOCL(OfficialStartMixin, ExtraDevice):
         noise = self._noise_stream(entry["noise_key"])
         entry["areas"] = {channel: self._injections(channel, per_ul[channel] * injection_ul, noise) for channel in channels}
         entry["vented"] = dict(vented)
+        if self._material_sink is not None:
+            entry["_material_draw_components"] = taken
+            entry["_material_draw_routes"] = [("syringe_vent", "vent", 0.0, vented)]
         return sample_state.components(values)
 
     def _measure(self, entry, sample):
@@ -464,6 +469,10 @@ class Bed:
     def __init__(self):
         self.pool, self.holdup = _well(), _well()
         self.bands = []  # {"name", "amount" (left in the bed), "x" (bed lengths), "var", "eluted" (cumulative fraction)}
+
+    @property
+    def volume_ul(self):
+        return self.pool.volume_ul + self.holdup.volume_ul
 
     def contents(self):
         out = {}
@@ -689,6 +698,11 @@ class Extrahera(ad.AnalyticalDevice):
         self._truth[job_id] = {"fault": fault, "eluted": {}}
         self._plan = events
         self._rows = rows
+        if self._material_sink is not None:
+            self._material_bed_flows = []
+            for well, prev_bed in self.beds.items():
+                self._record_material("replace_bed", f"{self.id}:bed:{well}", f"{self.id}:waste",
+                                      volume_ul=prev_bed.volume_ul, components=prev_bed.contents())
         if self.official_ops and self.beds:
             for prev_bed in self.beds.values():
                 for name, amt in prev_bed.contents().items():
@@ -736,7 +750,17 @@ class Extrahera(ad.AnalyticalDevice):
         return self.inspect()
 
     def _end(self, job, end_s, status, error=None):
-        self._lineage_purify(job)
+        events_by_well = self._lineage_purify(job)
+        if self._material_sink is not None:
+            for well, bed in self.beds.items():
+                self._queue_bed_flow(well, "bed_retention", f"{self.id}:bed:{well}", f"{self.id}:retained:{well}",
+                                     bed.volume_ul, bed.contents())
+            for well, kind, source, target, direction, volume, components in self._material_bed_flows:
+                event_seq = events_by_well.get(well)
+                self._record_material(kind, source, target, direction=direction,
+                                      volume_ul=volume, components=components,
+                                      event_seqs=(event_seq,) if event_seq is not None else ())
+            self._material_bed_flows.clear()
         job.update(status=status, finished_s=end_s)
         if error:
             job["error"] = error
@@ -769,6 +793,11 @@ class Extrahera(ad.AnalyticalDevice):
         return deepcopy(job)
 
     # ---------------------------------------------------------- liquid handling
+    def _queue_bed_flow(self, well, kind, source, target, volume_ul, components, *, direction="internal"):
+        if self._material_sink is not None:
+            # The per-bed lineage event is created at job end, after all these transfers.
+            self._material_bed_flows.append((well, kind, source, target, direction, volume_ul, dict(components)))
+
     def _dispense(self, job, event, record):
         step = self.method["steps"][event["step"]]
         volume = step["volume"]
@@ -785,41 +814,48 @@ class Extrahera(ad.AnalyticalDevice):
         for row in self._rows:
             well = row["position"].split(":")[1]
             bed = self.beds[well]
-            if step["operation"] == "load":
-                vial = self.positions[row["position"]]
-                before = vial.well
-                vial.well, taken = take(vial.well, volume)
-                portion = Well(volume, 0.0, components=taken)
-                self._lineage_draw(well, vial, before)
-            else:
-                bottle = self.positions[step["solvent"]]
-                before = bottle.well
-                bottle.well, taken = take(bottle.well, volume)
-                portion = Well(volume, 0.0, components=taken)
-                self._lineage_draw(well, bottle, before)
+            load = step["operation"] == "load"
+            vessel = self.positions[row["position"] if load else step["solvent"]]
+            before = vessel.well
+            vessel.well, taken = take(before, volume)
+            actual_ul = volume
+            bed_path = f"{self.id}:bed:{well}"
+            if self._material_sink is not None:
+                actual_ul = max(0.0, before.volume_ul - vessel.well.volume_ul)
+                self._queue_bed_flow(well, "spe_sample" if load else "spe_solvent", vessel.id, bed_path,
+                                     actual_ul, ad.amounts_of(taken), direction="out")
+            portion = Well(actual_ul, 0.0, components=taken)
+            self._lineage_draw(well, vessel, before)
             if dead_ul > 0.0:
                 portion, dead_portion = cut(portion, dead_ul)
                 book(self._ledger["waste"], dead_portion.components)
+                self._queue_bed_flow(well, "head_dead_volume", bed_path, f"{self.id}:waste",
+                                     dead_portion.volume_ul, ad.amounts_of(dead_portion.components))
                 self._lineage_effluent(well, "waste", dead_portion.volume_ul)
             if self.official_ops and step["operation"] == "load":
                 carry_frac = _p("spe.carryover_residue_fraction")
-                kept_comp = {}
+                kept_comp, residue = {}, {}
                 for name, item in portion.components.items():
                     c_amt = item.amount * carry_frac
                     if c_amt > 0:
+                        residue[name] = c_amt
                         self._ledger["carryover"][name] = self._ledger["carryover"].get(name, 0.0) + c_amt
                         self._dirty = True
                     kept_comp[name] = replace(item, amount=item.amount - c_amt)
                 portion = replace(portion, components=sample_state.components(kept_comp))
+                self._queue_bed_flow(well, "head_retention", bed_path, f"{self.id}:carryover", 0.0, residue)
             if carry_in:
+                self._queue_bed_flow(well, "head_release", f"{self.id}:carryover", bed_path, 0.0, carry_in)
                 portion = blend(portion, Well(0.0, 0.0, components=sample_state.components(carry_in)))
             bed.pool = blend(bed.pool, portion)
             if bed.pool.volume_ul > media["reservoir_ul"] + 1e-9:
                 bed.pool, spilled = cut(bed.pool, bed.pool.volume_ul - media["reservoir_ul"])
                 book(self._ledger["waste"], spilled.components)
+                self._queue_bed_flow(well, "bed_overflow", bed_path, f"{self.id}:waste",
+                                     spilled.volume_ul, ad.amounts_of(spilled.components))
                 self._lineage_effluent(well, "waste", spilled.volume_ul)
                 record["overflow_wells"] = sorted(set(record["overflow_wells"]) | {well})
-            self._ledger["moved_ul"] += volume
+            self._ledger["moved_ul"] += actual_ul
         if dead_ul > 0.0:
             self._unprimed_dead_ul = 0.0
             self._head_primed = True
@@ -912,8 +948,11 @@ class Extrahera(ad.AnalyticalDevice):
     def _deliver(self, target, well, effluent, record):
         if effluent.volume_ul <= 0 and not effluent.components:
             return
+        bed_path = f"{self.id}:bed:{well}"
         if target == "waste":
             book(self._ledger["waste"], effluent.components)
+            self._queue_bed_flow(well, "spe_waste", bed_path, f"{self.id}:waste", effluent.volume_ul,
+                                 ad.amounts_of(effluent.components))
             self._lineage_effluent(well, "waste", effluent.volume_ul)
             return
         vial = self.positions[f"{target}:{well}"]
@@ -921,10 +960,14 @@ class Extrahera(ad.AnalyticalDevice):
         if effluent.volume_ul > room + 1e-9:
             effluent, spilled = cut(effluent, room)
             book(self._ledger["waste"], spilled.components)
+            self._queue_bed_flow(well, "collection_overflow", bed_path, f"{self.id}:waste",
+                                 spilled.volume_ul, ad.amounts_of(spilled.components))
             self._lineage_effluent(well, "waste", spilled.volume_ul)
             record["overflow_wells"] = sorted(set(record["overflow_wells"]) | {well})
         self._lineage_effluent(well, target, effluent.volume_ul, vial)
         vial.well = deliver(vial.well, effluent.volume_ul, effluent.components)
+        self._queue_bed_flow(well, "spe_collection", bed_path, vial.id, effluent.volume_ul,
+                             ad.amounts_of(effluent.components), direction="in")
 
     # ---------------------------------------------------------- lineage hooks (simulator/lineage.py)
     def _lineage_trace(self, log, well):
@@ -967,7 +1010,8 @@ class Extrahera(ad.AnalyticalDevice):
         runs = self.__dict__.get("_lineage_runs", {})
         trace = runs.pop(job["job_id"], None)
         if log is None or not trace:
-            return
+            return {}
+        event_seqs = {}
         params = {"command": job["command"], **job["method"]}
         for well, info in trace.items():
             if not info["inputs"]:
@@ -984,6 +1028,8 @@ class Extrahera(ad.AnalyticalDevice):
                 vial.well = lineage.tag(vial.well, made)
             if info["waste_ul"] > 0:
                 outputs.append((log.new_node(parents, visible=False), "waste", info["waste_ul"]))
-            log.record("purify", instrument=self.id, time_s=job["started_s"], inputs=inputs, outputs=outputs,
-                       params=params | {"position": f"sample:{well}"},
-                       loss_ul=sum(volume for _, volume in inputs) - sum(row[2] for row in outputs))
+            event = log.record("purify", instrument=self.id, time_s=job["started_s"], inputs=inputs, outputs=outputs,
+                               params=params | {"position": f"sample:{well}"},
+                               loss_ul=sum(volume for _, volume in inputs) - sum(row[2] for row in outputs))
+            event_seqs[well] = event.seq
+        return event_seqs

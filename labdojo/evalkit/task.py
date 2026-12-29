@@ -11,7 +11,10 @@ from types import SimpleNamespace
 from . import PROTOCOL
 
 ROOT = Path(__file__).resolve().parent
-EXAMPLES = ("colorimeter", "queue", "balance", "reader")
+_JSON_EXAMPLES = ("colorimeter", "queue", "balance", "reader")
+LABWORLD_TASK_ID = "labworld-transfer"
+_LABWORLD_TASK_SHA256 = "bae704b977dcbf9341de107439e61b437436ecbf7ffb40f20d8f5be2a3b808c8"
+EXAMPLES = (*_JSON_EXAMPLES, LABWORLD_TASK_ID)
 KINDS = ("state", "claim", "diagnosis", "prediction", "method")
 FILES = ("task.toml", "instruction.md", "instruction.zh.md", "task.py")
 REQUIRED = {"actions", "wall_s", "time_s"}
@@ -25,6 +28,14 @@ def canonical(value):
 
 def digest(value):
     return sha256(canonical(value).encode()).hexdigest()
+
+
+def _native_world(task_id, files):
+    if task_id != LABWORLD_TASK_ID:
+        return False
+    if digest(files) != _LABWORLD_TASK_SHA256:
+        raise ValueError("LabWorld requires the exact registered task package")
+    return True
 
 
 def parse(text):
@@ -64,6 +75,9 @@ def read_files(folder):
         if path.is_symlink() or not path.is_file() or path.stat().st_size > MAX_BYTES:
             raise ValueError(f"expected regular file {name} (at most 1 MiB)")
         result[name] = path.read_bytes().decode("utf-8")
+    if folder == ROOT / "examples" / LABWORLD_TASK_ID:
+        # Train trusts the installed directory. Check it even if someone replaced the task ID.
+        _native_world(LABWORLD_TASK_ID, result)
     return result
 
 
@@ -97,6 +111,10 @@ class Task:
     parameters: dict
     code: SimpleNamespace
 
+    @property
+    def native_world(self):
+        return _native_world(self.info["id"], self.files)
+
     @classmethod
     def load(cls, files, trust=None):
         if (not isinstance(files, dict) or not (set(FILES) - {"instruction.zh.md"}) <= files.keys()
@@ -116,22 +134,27 @@ class Task:
         parameters = clone(cfg.get("parameters", {}))
         if not isinstance(parameters, dict):
             raise ValueError("parameters must be a table")
+        native_world = _native_world(meta["id"], files)
         # An archive can supply text, never the authority to execute new Python.
         if trust is not None:
             trusted = read_files(trust)
             if trusted != files:
                 raise ValueError("trusted task differs from the frozen files")
             source = trusted["task.py"]
+        elif native_world:
+            source = files["task.py"]
         else:
-            source = next((x for name in EXAMPLES
+            source = next((x for name in _JSON_EXAMPLES
                            if (x := (ROOT / "examples" / name / "task.py").read_bytes().decode())
                            == files["task.py"]), None)
             if source is None:
                 raise ValueError("review the author code and supply --trust-task DIR for this exact task")
         namespace = {"__name__": "labdojo_author_task"}
         exec(compile(source, "task.py", "exec", dont_inherit=True), namespace)
-        if not all(callable(namespace.get(k)) for k in ("start", "step", "grade")):
-            raise ValueError("task.py must implement start, step and grade")
+        hooks = ("grade", "reference") if native_world else ("start", "step", "grade")
+        if not all(callable(namespace.get(k)) for k in hooks):
+            expected = "grade and reference" if native_world else "start, step and grade"
+            raise ValueError(f"task.py must implement {expected}")
         for name in ("reference", "start_with_profile"):
             if name in namespace and not callable(namespace[name]):
                 raise ValueError(f"{name} must be callable when provided")

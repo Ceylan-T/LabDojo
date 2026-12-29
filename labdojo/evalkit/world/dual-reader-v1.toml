@@ -1,0 +1,12 @@
+schema_version = 1
+id = "dual-reader-v1"
+
+[devices]
+left = { asset = "absorbance_reader" }
+right = { asset = "absorbance_reader" }
+
+[ports."bench.input"]
+accepts = ["microplate_96"]
+
+[ports."bench.archive"]
+accepts = ["microplate_96"]

@@ -1,5 +1,6 @@
 """Verify a sealed training record using the locally trusted Eval task."""
 
+from contextlib import closing
 import re
 
 from labdojo.evalkit.engine import Trial
@@ -58,6 +59,9 @@ def verify_reward(record, spec):
     record = clone(record)
     if not isinstance(record, dict) or not isinstance(record.get("report"), dict):
         raise ValueError("reward requires a sealed trial record")
+    if type(spec.task) is not str:
+        from .world import verify
+        return verify(record, spec, folder)[0]
     if record.get("files") != read_files(folder):
         raise ValueError("record task differs from the selected built-in task")
 
@@ -71,10 +75,10 @@ def verify_reward(record, spec):
         raise ValueError("training record digest mismatch")
     training = record.pop("training", None)
     record["sha256"] = digest(record)
-    replayed = Trial.replay(record, trust=folder)
-    _verify_turns(training, replayed, spec)
-    if replayed.status not in ("submitted", "no_submission", "timeout"):
-        raise ValueError("reward requires a sealed training episode")
-    grade = replayed.grade()
-    return {"reward": int(grade["strict_pass"]), "score": grade["score"],
-            "strict_pass": grade["strict_pass"], "status": grade["status"]}
+    with closing(Trial.replay(record, trust=folder)) as replayed:
+        _verify_turns(training, replayed, spec)
+        if replayed.status not in ("submitted", "no_submission", "timeout"):
+            raise ValueError("reward requires a sealed training episode")
+        grade = replayed.grade()
+        return {"reward": int(grade["strict_pass"]), "score": grade["score"],
+                "strict_pass": grade["strict_pass"], "status": grade["status"]}

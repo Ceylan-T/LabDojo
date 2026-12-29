@@ -258,13 +258,15 @@ html:lang(zh) .source-note { display: none; }
   #replay-list .group + .caption + .group { margin-top: 8px; }
   #replay-list .group { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
   #replay-list .row-link { min-width: 0; padding: 7px 8px; text-align: center; }
+  #replay-list [data-replay="trajectory"] { grid-column: 1 / -1; }
+  #replay-list [data-replay="trajectory"] svg { display: none; }
   #replay-list .row-link + .row-link { border-top: 0; border-left: .5px solid var(--sep); }
   #replay-list .row-link b { font-size: 13px; line-height: 1.25; white-space: normal; }
 }
 
 body[data-archive] :is(.stage, #tools, #device-strip) { visibility: hidden; pointer-events: none; }
 body[data-archive] { background: #e8edf5; }
-#archive-frame {
+#archive-frame, #trajectory-frame {
   position: fixed;
   top: 12px;
   left: var(--free-left);
@@ -276,7 +278,7 @@ body[data-archive] { background: #e8edf5; }
 }
 @media (max-width: 760px) {
   body[data-archive] #card { max-height: 32dvh; }
-  #archive-frame { top: var(--free-top); height: calc(100dvh - var(--free-top) - 12px); }
+  #archive-frame, #trajectory-frame { top: var(--free-top); height: calc(100dvh - var(--free-top) - 12px); }
 }
 
 /* The Lab keeps the active instrument or workcell selected while its run is open. */

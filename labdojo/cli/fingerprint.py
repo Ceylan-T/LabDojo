@@ -50,10 +50,11 @@ def cli_fingerprint_files():
     """Include all runtime Python and simulation settings, including new adapters."""
     paths = [*ROOT.glob("*.py"), *ROOT.glob("*.toml")]
     for folder in ("cli", "simulator", "tools", "interfaces", "examples", "visibility_contract", "specs",
-                   "calibration"):
+                   "calibration", "labworld"):
         paths.extend(p for p in (ROOT / folder).rglob("*") if p.suffix in {".py", ".toml", ".json"})
     # Freeze the runner with the CLI. Individual tasks carry their own content digest.
     paths.extend((ROOT / "evalkit").glob("*.py"))
+    paths.extend(p for p in (ROOT / "evalkit/world").glob("*") if p.suffix in {".py", ".toml"})
     for folder in ("train", "train/adapters"):
         paths.extend((ROOT / folder).glob("*.py"))
     paths.extend(WORKCELLS.glob("*/*.toml"))
@@ -69,3 +70,12 @@ def cli_evaluation_version():
 @cache
 def cli_public_evaluation_version():
     return _fingerprint(cli_fingerprint_files(), public_only=True)
+
+
+# Public installations freeze one complete runtime, including all LabWorld assets.
+def material_fingerprint_files():
+    return cli_fingerprint_files()
+
+
+def material_evaluation_version(*, public_only=False):
+    return cli_public_evaluation_version() if public_only else cli_evaluation_version()

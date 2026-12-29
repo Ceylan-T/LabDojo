@@ -1,0 +1,146 @@
+# LabDojo Validate CI Integration Example (GitHub Actions)
+#
+# Copy this file to .github/workflows/labdojo-validate.yml to gate scheduler
+# changes on deterministic A/B virtual commissioning across both Python and HTTP
+# transports. The default A/A check should pass. Select scheduler_b and
+# expect_gate_block to exercise the intentional regression in a manual run.
+#
+# Frozen exit code contract for `labdojo validate compare`:
+#   0 = PASS (no regressions and no blocking violations)
+#   1 = FAIL (blocking violations or behavioral regressions detected)
+#   2 = INCONCLUSIVE / INCOMPARABLE (missing fault coverage, skipped cases, or
+#       mismatched baseline/candidate environment digests)
+
+name: LabDojo Validate Regression Gate
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      baseline_scheduler:
+        description: "Baseline scheduler name or module:Class reference"
+        required: false
+        default: "scheduler_a"
+        type: string
+      candidate_scheduler:
+        description: "Candidate scheduler name or module:Class reference"
+        required: false
+        default: "scheduler_a"
+        type: string
+      suite:
+        description: "Validation suite identifier or path"
+        required: false
+        default: "validate_suite_v1"
+        type: string
+      expect_gate_block:
+        description: "Set true when running self-test with buggy scheduler_b to verify exit code 1"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  validate-compare:
+    name: Validate (${{ matrix.transport }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        transport: [python, http]
+
+    env:
+      BASELINE_SCHEDULER: ${{ inputs.baseline_scheduler || 'scheduler_a' }}
+      CANDIDATE_SCHEDULER: ${{ inputs.candidate_scheduler || 'scheduler_a' }}
+      VALIDATE_SUITE: ${{ inputs.suite || 'validate_suite_v1' }}
+      VALIDATE_TRANSPORT: ${{ matrix.transport }}
+      EXPECT_GATE_BLOCK: ${{ inputs.expect_gate_block || false }}
+      REPORT_DIR: artifacts/validate-${{ matrix.transport }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install LabDojo
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e .
+
+      - name: Run LabDojo Validate A/B comparison (${{ matrix.transport }})
+        id: validate_compare
+        run: |
+          mkdir -p "${REPORT_DIR}"
+          set +e
+          labdojo validate compare \
+            --baseline "${BASELINE_SCHEDULER}" \
+            --candidate "${CANDIDATE_SCHEDULER}" \
+            --transport "${VALIDATE_TRANSPORT}" \
+            --suite "${VALIDATE_SUITE}" \
+            --adapter synthetic_enterprise \
+            --out-dir "${REPORT_DIR}" \
+            --json-out "${REPORT_DIR}/comparison_report.json" \
+            --html-out "${REPORT_DIR}/comparison_report.html"
+          EXIT_CODE=$?
+          set -e
+
+          echo "exit_code=${EXIT_CODE}" >> "${GITHUB_OUTPUT}"
+
+          {
+            echo "## LabDojo Validate (${VALIDATE_TRANSPORT})"
+            echo ""
+            echo "- Baseline: \`${BASELINE_SCHEDULER}\`"
+            echo "- Candidate: \`${CANDIDATE_SCHEDULER}\`"
+            echo "- Suite: \`${VALIDATE_SUITE}\`"
+            echo "- Exit Code: \`${EXIT_CODE}\`"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+          case "${EXIT_CODE}" in
+            0)
+              echo "PASS: Candidate matched baseline with zero blocking violations."
+              echo "- Verdict: PASS (exit 0)" >> "${GITHUB_STEP_SUMMARY}"
+              if [ "${EXPECT_GATE_BLOCK}" = "true" ]; then
+                echo "::error::Expected gate block (exit 1) in self-test mode, but got exit 0."
+                exit 1
+              fi
+              ;;
+            1)
+              echo "FAIL: Behavioral regressions or rule violations detected (exit 1)."
+              echo "- Verdict: FAIL (exit 1, blocking violations or regressions detected)" >> "${GITHUB_STEP_SUMMARY}"
+              if [ "${EXPECT_GATE_BLOCK}" = "true" ]; then
+                echo "Self-test verified: regression gate correctly blocked candidate with exit 1."
+                exit 0
+              fi
+              exit 1
+              ;;
+            2)
+              echo "::error::INCONCLUSIVE or INCOMPARABLE (exit 2): check fault coverage and baseline comparability."
+              echo "- Verdict: INCONCLUSIVE / INCOMPARABLE (exit 2)" >> "${GITHUB_STEP_SUMMARY}"
+              exit 2
+              ;;
+            *)
+              echo "::error::Unexpected Validate runner exit code: ${EXIT_CODE}"
+              echo "- Verdict: ERROR (unexpected exit ${EXIT_CODE})" >> "${GITHUB_STEP_SUMMARY}"
+              exit "${EXIT_CODE}"
+              ;;
+          esac
+
+      - name: Upload Validate JSON, HTML, and JSONL artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: labdojo-validate-${{ matrix.transport }}
+          path: |
+            ${{ env.REPORT_DIR }}/*.json
+            ${{ env.REPORT_DIR }}/*.html
+            ${{ env.REPORT_DIR }}/*.jsonl
+          if-no-files-found: error
+          retention-days: 14

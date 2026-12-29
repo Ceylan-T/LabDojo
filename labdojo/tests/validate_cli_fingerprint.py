@@ -3,6 +3,8 @@
 import hashlib
 import json
 from pathlib import Path
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import tomllib
 import unittest
@@ -16,8 +18,8 @@ from labdojo.cli.session import Session
 from labdojo.paths import ROOT
 
 # Freeze the research preview separately from official evaluations.
-PREVIEW_FILES = 409
-PREVIEW_SHA256 = "8a18ddef3417d189ef328fa8ca8bc72eeeb606d05e68dd15150fda59abed3b31"
+PREVIEW_FILES = 464
+PREVIEW_SHA256 = "00b7c8cf55de0e795c99a44a62a87d2d6cb90862d572e7a6d9f0a56e31882c9e"
 DISPATCH_SHA256 = "27c8ad55938efa86b8054c65d0d2620846ad71535a10ded4bf5a705fa5f220db"
 
 
@@ -33,6 +35,23 @@ def validate_release(files, read):
 
 
 class SourceChecks(unittest.TestCase):
+    def test_position_import_does_not_load_the_command_registry(self):
+        # Run in a fresh interpreter. Other tests may have imported the registry.
+        check = """
+import sys
+sys.path.insert(0, sys.argv[1])
+from labdojo.cli import unified_world_positions as positions
+if "labdojo.cli.unified_family_registry" in sys.modules:
+    raise RuntimeError("loading slot positions must not initialize the command registry")
+from labdojo.cli.unified_family_registry import all_known_carrier_format_names
+if all_known_carrier_format_names is not positions.all_known_carrier_format_names:
+    raise RuntimeError("the legacy registry must export the shared format query")
+formats = positions.allowed_empty_carrier_formats(frozenset(), allow_full_families=True)
+if not formats or formats != all_known_carrier_format_names():
+    raise RuntimeError("the registry and full-family slot formats disagree")
+"""
+        subprocess.run([sys.executable, "-I", "-S", "-B", "-c", check, str(ROOT.parent)], check=True)
+
     def test_frozen_identity(self):
         files = cli_fingerprint_files()
         validate_release(files, lambda name: (ROOT / name).read_bytes())
@@ -48,8 +67,8 @@ class SourceChecks(unittest.TestCase):
 
     def test_train_runtime_and_teaching_task(self):
         modules = {
-            "train/__init__.py", "train/__main__.py", "train/batch.py", "train/cli.py",
-            "train/demo.py", "train/dispatch.py", "train/env.py", "train/pool.py",
+            "train/__init__.py", "train/__main__.py", "train/batch.py", "train/batch_data.py", "train/cli.py",
+            "train/demo.py", "train/dispatch.py", "train/env.py", "train/pool.py", "train/world.py",
             "train/rewards.py", "train/rollout.py", "train/sampler.py", "train/traces.py",
             "train/adapters/__init__.py", "train/adapters/dialogue.py", "train/adapters/recipe.py",
             "train/adapters/verl.py", "train/adapters/verl_grpo.py",
@@ -99,6 +118,17 @@ class SourceChecks(unittest.TestCase):
         for relative in ("simulator/parameters", "simulator/calibrated"):
             self.assertFalse((ROOT / relative).exists(), relative)
 
+    def test_validate_stays_on_host(self):
+        # Validate has its own contract and runs on the host. It is never part
+        # of an EvalKit sandbox or a training task.
+        files = sorted(path.relative_to(ROOT).as_posix()
+                       for path in (ROOT / "validate").rglob("*")
+                       if path.is_file() and "__pycache__" not in path.parts)
+        self.assertEqual(len(files), 43)
+        self.assertEqual(fingerprint_files(files),
+                         "b03b9beae5367101d05f1a145c7f217d9f6aba5337ea862d059cdda8adeed32a")
+        self.assertTrue(set(files).isdisjoint(cli_fingerprint_files()))
+
     def test_preview_inputs(self):
         for relative in ("cli/scenarios", "cli/layouts", "specs/task_briefs.json", "evaluation", "pilots", "task_plugins"):
             self.assertFalse((ROOT / relative).exists(), relative)
@@ -106,8 +136,48 @@ class SourceChecks(unittest.TestCase):
             with path.open("rb") as src:
                 self.assertNotIn("hidden", tomllib.load(src), path.name)
 
-    def test_receipts_and_strict_replay(self):
+    def test_labworld_receipts_and_strict_replay(self):
+        from labdojo.labworld.named_commands import execute
+
         session = Session()
+        self.assertEqual(session.task_version, 9)
+        self.assertEqual(len(session.unified_session.device_capabilities), 182)
+        for cmd in ("task", "list --limit 2", "lab path --carrier P2 --to clariostar_2",
+                    "transfer P2 --to clariostar_2"):
+            self.assertTrue(execute(session, cmd.split(), interface="cli").ok, cmd)
+        session.close()
+        text = session.evaluator_jsonl()
+        restored = replay_jsonl(text)
+        self.assertEqual(restored.world.carrier_location("P2"), ("B", "tray"))
+        self.assertEqual(restored.world.time_us, session.world.time_us)
+        self.assertEqual(restored.remaining(), session.remaining())
+        rows = [json.loads(line) for line in text.splitlines()]
+        for row in rows:
+            row["source"]["evaluation_version"] = "8a18ddef3417d189ef328fa8ca8bc72eeeb606d05e68dd15150fda59abed3b31"
+        with self.assertRaisesRegex(ReplayError, "fingerprint mismatch"):
+            replay_jsonl("\n".join(map(json.dumps, rows)) + "\n")
+
+    def test_unexpanded_starter_inputs_roundtrip(self):
+        from labdojo.cli.session import DEFAULT_SCENARIO
+        from labdojo.cli.unified_world import UnifiedWorldConfigError
+        from labdojo.labworld.named_commands import execute
+
+        initial = tomllib.loads(DEFAULT_SCENARIO.read_text(encoding="utf-8"))
+        for source in (DEFAULT_SCENARIO, initial):
+            with self.subTest(kind=type(source).__name__):
+                session = Session(source)
+                self.assertTrue(execute(session, ["task"], interface="cli").ok)
+                session.close()
+                recorded = session.evaluator_jsonl()
+                self.assertEqual(replay_jsonl(recorded).task_version, 9)
+                if isinstance(source, Path):
+                    self.assertEqual(replay_jsonl(recorded, scenario=source).task_version, 9)
+        self.assertEqual(initial, tomllib.loads(DEFAULT_SCENARIO.read_text(encoding="utf-8")))
+        with self.assertRaises(UnifiedWorldConfigError):
+            Session({**initial, "hidden": {"seed": 9}})
+
+    def test_receipts_and_strict_replay(self):
+        session = Session(ROOT / "examples" / "preview.toml")
         for tokens in (["task"], ["describe", "reader", "--available"], ["status"]):
             self.assertTrue(Core.execute(session, tokens, interface="cli").ok)
         session.close()

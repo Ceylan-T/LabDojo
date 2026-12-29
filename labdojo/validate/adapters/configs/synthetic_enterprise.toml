@@ -1,0 +1,469 @@
+# Declarative customer-side Validate adapter configuration for the synthetic
+# empty-carrier enterprise workcell.
+#
+# This file configures customer-interface translation ONLY (customer protocol <->
+# LabDojo Validate unified contract). It is strictly separate from simulator
+# internal device adapters under labdojo/simulator/.
+
+customer_id = "synthetic_enterprise"
+adapter_name = "synthetic_enterprise"
+adapter_version = "1.0.0"
+
+[metadata]
+protocol = "synthetic_enterprise_v1"
+ok_status_code = "OK"
+description = "Synthetic enterprise empty-carrier three-device workcell interface"
+empty_carrier_only = true
+
+[idempotency]
+# CRITICAL: Default customer interface makes NO deduplication guarantee.
+# Native CLI --request-id dedup and adapter-side dedup MUST stay disabled unless
+# a customer interface explicitly declares idempotency semantics.
+mode = "none"
+key_field = "client_request_id"
+use_native_cli_request_id = false
+replay_cached_receipt = false
+reject_conflicting_payload = true
+
+[device_map]
+"SHK-01" = "shaker"
+"RDR-01" = "reader"
+"INC-01" = "kbf"
+"BENCH" = "bench"
+"WORLD" = "world"
+
+[slot_map]
+"BENCH:A1" = "bench.plate_1"
+"BENCH:A2" = "bench.plate_2"
+"BENCH:V1" = "bench.vial_1"
+"SHK-01:NEST" = "shaker.nest"
+"RDR-01:TRAY" = "reader.tray"
+"INC-01:S1" = "kbf.1"
+
+[carrier_map]
+"BC-P1" = "plate-1"
+"BC-P2" = "plate-2"
+"BC-V1" = "vial-1"
+
+[status_code_map]
+DEVICE_BUSY = "ERR_EQP_BUSY"
+POSITION_OCCUPIED = "ERR_POS_OCCUPIED"
+DEVICE_OFFLINE = "ERR_EQP_OFFLINE"
+DOOR_CLOSED = "ERR_INTERLOCK_DOOR_CLOSED"
+CARRIER_MISSING = "ERR_LABWARE_NOT_FOUND"
+WRONG_FORMAT = "ERR_LABWARE_FORMAT_MISMATCH"
+POSITION_UNKNOWN = "ERR_POS_UNKNOWN"
+COMMAND_REJECTED = "ERR_CMD_REJECTED"
+UNSUPPORTED_OPERATION = "ERR_OP_UNSUPPORTED"
+REQUEST_LOST = "ERR_TRANSPORT_REQUEST_LOST"
+RECEIPT_LOST = "ERR_TRANSPORT_RECEIPT_LOST"
+TIMEOUT = "ERR_OP_TIMEOUT"
+UNCERTAIN_STATE = "ERR_STATE_UNCERTAIN"
+DUPLICATE_REQUEST = "ERR_DUPLICATE_REQ"
+SESSION_CLOSED = "ERR_SESSION_CLOSED"
+JOB_NOT_FOUND = "ERR_JOB_NOT_FOUND"
+INVALID_ARGUMENT = "ERR_INVALID_PARAM"
+INTERNAL_ERROR = "ERR_INTERNAL"
+
+[http_status_map]
+DEVICE_BUSY = 409
+POSITION_OCCUPIED = 409
+DEVICE_OFFLINE = 503
+DOOR_CLOSED = 409
+CARRIER_MISSING = 404
+WRONG_FORMAT = 422
+POSITION_UNKNOWN = 404
+COMMAND_REJECTED = 409
+UNSUPPORTED_OPERATION = 501
+REQUEST_LOST = 502
+RECEIPT_LOST = 502
+TIMEOUT = 504
+UNCERTAIN_STATE = 409
+DUPLICATE_REQUEST = 409
+SESSION_CLOSED = 410
+JOB_NOT_FOUND = 404
+INVALID_ARGUMENT = 400
+INTERNAL_ERROR = 500
+
+[[operations]]
+customer_op = "transfer_plate"
+unified_op = "move_carrier"
+http_method = "POST"
+http_path = "/api/v1/transfers"
+default_async = false
+supported = true
+
+[[operations.params]]
+customer_name = "barcode"
+canonical_name = "carrier"
+value_kind = "carrier_id"
+required = true
+
+[[operations.params]]
+customer_name = "destination"
+canonical_name = "to"
+value_kind = "slot_id"
+required = true
+
+[[operations.params]]
+customer_name = "duration_ms"
+canonical_name = "duration_s"
+value_kind = "number"
+required = false
+
+[operations.params.unit]
+customer_unit = "ms"
+canonical_unit = "s"
+scale = 0.001
+offset = 0.0
+
+[[operations.params]]
+customer_name = "equipment_id"
+canonical_name = "device"
+value_kind = "device_id"
+required = false
+default = "WORLD"
+
+[[operations]]
+customer_op = "confirm_plate_location"
+unified_op = "confirm_carrier_slot"
+http_method = "POST"
+http_path = "/api/v1/labware/confirm-location"
+default_async = false
+supported = true
+
+[[operations.params]]
+customer_name = "barcode"
+canonical_name = "carrier"
+value_kind = "carrier_id"
+required = true
+
+[[operations.params]]
+customer_name = "position"
+canonical_name = "slot"
+value_kind = "slot_id"
+required = true
+
+[[operations.params]]
+customer_name = "equipment_id"
+canonical_name = "device"
+value_kind = "device_id"
+required = false
+default = "WORLD"
+
+[[operations]]
+customer_op = "tray_open"
+unified_op = "open_tray"
+http_method = "POST"
+http_path = "/api/v1/equipment/tray/open"
+default_async = false
+supported = true
+
+[[operations.params]]
+customer_name = "equipment_id"
+canonical_name = "device"
+value_kind = "device_id"
+required = false
+default = "RDR-01"
+
+[[operations]]
+customer_op = "tray_close"
+unified_op = "close_tray"
+http_method = "POST"
+http_path = "/api/v1/equipment/tray/close"
+default_async = false
+supported = true
+
+[[operations.params]]
+customer_name = "equipment_id"
+canonical_name = "device"
+value_kind = "device_id"
+required = false
+default = "RDR-01"
+
+[[operations]]
+customer_op = "door_open"
+unified_op = "open_door"
+http_method = "POST"
+http_path = "/api/v1/equipment/door/open"
+default_async = false
+supported = true
+
+[[operations.params]]
+customer_name = "equipment_id"
+canonical_name = "device"
+value_kind = "device_id"
+required = false
+default = "INC-01"
+
+[[operations]]
+customer_op = "door_close"
+unified_op = "close_door"
+http_method = "POST"
+http_path = "/api/v1/equipment/door/close"
+default_async = false
+supported = true
+
+[[operations.params]]
+customer_name = "equipment_id"
+canonical_name = "device"
+value_kind = "device_id"
+required = false
+default = "INC-01"
+
+[[operations]]
+customer_op = "door_set"
+unified_op = "set_door_fractions"
+http_method = "POST"
+http_path = "/api/v1/equipment/door/set"
+default_async = false
+supported = true
+
+[[operations.params]]
+customer_name = "equipment_id"
+canonical_name = "device"
+value_kind = "device_id"
+required = false
+default = "INC-01"
+
+[[operations.params]]
+customer_name = "outer_pct"
+canonical_name = "outer"
+value_kind = "number"
+required = true
+
+[operations.params.unit]
+customer_unit = "pct"
+canonical_unit = "fraction"
+scale = 0.01
+offset = 0.0
+
+[[operations.params]]
+customer_name = "glass_pct"
+canonical_name = "glass"
+value_kind = "number"
+required = true
+
+[operations.params.unit]
+customer_unit = "pct"
+canonical_unit = "fraction"
+scale = 0.01
+offset = 0.0
+
+[[operations]]
+customer_op = "get_state"
+unified_op = "read_state"
+http_method = "GET"
+http_path = "/api/v1/state"
+default_async = false
+supported = true
+
+[[operations.params]]
+customer_name = "equipment_id"
+canonical_name = "device"
+value_kind = "device_id"
+required = false
+default = "WORLD"
+
+[[operations.params]]
+customer_name = "fields"
+canonical_name = "fields"
+value_kind = "raw"
+required = false
+
+[[operations]]
+customer_op = "list_equipment"
+unified_op = "list_devices"
+http_method = "GET"
+http_path = "/api/v1/equipment"
+default_async = false
+supported = true
+
+[[operations]]
+customer_op = "list_labware"
+unified_op = "list_carriers"
+http_method = "GET"
+http_path = "/api/v1/labware"
+default_async = false
+supported = true
+
+[[operations]]
+customer_op = "list_positions"
+unified_op = "list_slots"
+http_method = "GET"
+http_path = "/api/v1/positions"
+default_async = false
+supported = true
+
+[[operations]]
+customer_op = "describe_equipment"
+unified_op = "describe_device"
+http_method = "GET"
+http_path = "/api/v1/equipment/describe"
+default_async = false
+supported = true
+
+[[operations.params]]
+customer_name = "equipment_id"
+canonical_name = "device"
+value_kind = "device_id"
+required = false
+default = "WORLD"
+
+[[operations.params]]
+customer_name = "action"
+canonical_name = "action"
+value_kind = "raw"
+required = false
+
+[[operations]]
+customer_op = "submit_transfer_job"
+unified_op = "submit_job"
+http_method = "POST"
+http_path = "/api/v1/jobs/transfers"
+default_async = true
+supported = true
+
+[[operations.params]]
+customer_name = "barcode"
+canonical_name = "carrier"
+value_kind = "carrier_id"
+required = true
+
+[[operations.params]]
+customer_name = "destination"
+canonical_name = "to"
+value_kind = "slot_id"
+required = true
+
+[[operations.params]]
+customer_name = "duration_ms"
+canonical_name = "duration_s"
+value_kind = "number"
+required = false
+
+[operations.params.unit]
+customer_unit = "ms"
+canonical_unit = "s"
+scale = 0.001
+offset = 0.0
+
+[[operations.params]]
+customer_name = "timeout_ms"
+canonical_name = "timeout_s"
+value_kind = "number"
+required = false
+
+[operations.params.unit]
+customer_unit = "ms"
+canonical_unit = "s"
+scale = 0.001
+offset = 0.0
+
+[[operations.params]]
+customer_name = "callback_url"
+canonical_name = "callback_url"
+value_kind = "raw"
+required = false
+
+[[operations.params]]
+customer_name = "action"
+canonical_name = "sub_operation"
+value_kind = "raw"
+required = false
+default = "move_carrier"
+
+[[operations.params]]
+customer_name = "equipment_id"
+canonical_name = "device"
+value_kind = "device_id"
+required = false
+default = "WORLD"
+
+[[operations]]
+customer_op = "get_job"
+unified_op = "query_job"
+http_method = "GET"
+http_path = "/api/v1/jobs/status"
+default_async = false
+supported = true
+
+[[operations.params]]
+customer_name = "job_id"
+canonical_name = "job_id"
+value_kind = "raw"
+required = true
+
+[[operations]]
+customer_op = "abort_job"
+unified_op = "cancel_job"
+http_method = "POST"
+http_path = "/api/v1/jobs/abort"
+default_async = false
+supported = true
+
+[[operations.params]]
+customer_name = "job_id"
+canonical_name = "job_id"
+value_kind = "raw"
+required = true
+
+[[operations]]
+customer_op = "await_job"
+unified_op = "wait_job"
+http_method = "POST"
+http_path = "/api/v1/jobs/wait"
+default_async = false
+supported = true
+
+[[operations.params]]
+customer_name = "job_id"
+canonical_name = "job_id"
+value_kind = "raw"
+required = true
+
+[[operations.params]]
+customer_name = "timeout_ms"
+canonical_name = "timeout_s"
+value_kind = "number"
+required = false
+
+[operations.params.unit]
+customer_unit = "ms"
+canonical_unit = "s"
+scale = 0.001
+offset = 0.0
+
+[[operations]]
+customer_op = "ack_receipt"
+unified_op = "confirm_receipt"
+http_method = "POST"
+http_path = "/api/v1/receipts/ack"
+default_async = false
+supported = true
+
+[[operations.params]]
+customer_name = "operation_id"
+canonical_name = "operation_id"
+value_kind = "raw"
+required = true
+
+[[operations]]
+customer_op = "tick_sim"
+unified_op = "advance_time"
+http_method = "POST"
+http_path = "/api/v1/sim/tick"
+default_async = false
+supported = true
+
+[[operations.params]]
+customer_name = "duration_ms"
+canonical_name = "duration_s"
+value_kind = "number"
+required = true
+
+[operations.params.unit]
+customer_unit = "ms"
+canonical_unit = "s"
+scale = 0.001
+offset = 0.0

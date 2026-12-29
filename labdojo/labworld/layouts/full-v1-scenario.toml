@@ -1,0 +1,39 @@
+# Public, unscored dye example. The initial well volumes, dye amounts and seed match examples/preview.toml.
+[public]
+simulation_seed = 101
+id = "labworld-full"
+version = 2
+world = "unified"
+brief = "Explore the synthetic reference lab, its devices, and inert sample plates."
+layout = "labworld/layouts/full-v1.toml"
+clock = "integrated"
+unified_full_families = true
+lineage = "internal"
+reader_blank_jobs = true
+
+[public.budget]
+time_s = 7200.0
+moves = 100
+reads = 200
+tips = 100
+actions = 1000
+recovery_attempts = 10
+
+[public.environment]
+temperature_c = 22.0
+relative_humidity = 0.45
+
+[public.carriers.P1]
+format = "microplate_96"
+slot = "bench.start"
+
+[public.carriers.P2]
+format = "microplate_96"
+slot = "bench.out"
+
+[public.initial_carriers.P1]
+extinction_per_mM_cm = { "450" = 20.0, "600" = 0.05 }
+wells = { A1 = { volume_ul = 50.0, dye_nmol = 0.0 }, A2 = { volume_ul = 50.0, dye_nmol = 2.5 } }
+
+[public.initial_carriers.P2]
+extinction_per_mM_cm = { "450" = 20.0, "600" = 0.05 }

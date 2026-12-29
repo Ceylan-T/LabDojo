@@ -15,6 +15,7 @@ import shlex
 from traceback import format_exc
 from typing import Any, Literal
 
+from labdojo.labworld import FULL_LAYOUT_IDS, transfer, transport
 from labdojo.simulator.device_commands import DEFINED_ERRORS, DefinedExecutionError, FrameworkError, ValidationError
 from labdojo.simulator.lab_world import DeviceFault, SlotError
 from labdojo.simulator.world_kbf_adapter import KBF_ASSET_ID, KBF_DOOR_ACTUATION_S, WorldKBFAdapter
@@ -23,6 +24,7 @@ from labdojo.simulator.world_reader_adapter import READER_ASSET_ID, WorldAbsorba
 from . import unified_dsc2500_custody as _dc
 from . import unified_family_dispatch as _fd
 from . import unified_family_registry as _fr
+from . import unified_material as _um
 from . import unified_gridion_monitor as _gm
 from . import unified_hplc1260_custody as _hc
 from . import unified_kbf_program as _kp
@@ -44,17 +46,16 @@ UNIFIED_COMMANDS: dict[str, str] = {
     "time": "time", "log": "log [--last N]", "note": "note TEXT", "submit": "submit --answer JSON",
     "batch": "batch --text TEXT [--dry-run]", "help": "help [COMMAND]",
 }
-_BATCH_CHARGED = frozenset(("call", "batch"))
-_BATCH_CHARGED_JOBS = frozenset(("call", "wait", "cancel", "recover", "batch"))
-_BATCH_CHARGED_SET_JOBS = frozenset(("call", "set", "wait", "cancel", "recover", "batch"))
-_MUTATIONS = frozenset(("call", "note", "submit"))
-_MUTATIONS_JOBS = frozenset(("call", "wait", "cancel", "recover", "note", "submit"))
-_MUTATIONS_SET_JOBS = frozenset(("call", "set", "wait", "cancel", "recover", "note", "submit"))
+_BATCH_CHARGED = frozenset(("call", "transfer", "batch"))
+_BATCH_CHARGED_JOBS = frozenset(("call", "transfer", "wait", "cancel", "recover", "batch"))
+_BATCH_CHARGED_SET_JOBS = frozenset(("call", "transfer", "set", "wait", "cancel", "recover", "batch"))
+_MUTATIONS = frozenset(("call", "transfer", "note", "submit"))
+_MUTATIONS_JOBS = frozenset(("call", "transfer", "wait", "cancel", "recover", "note", "submit"))
+_MUTATIONS_SET_JOBS = frozenset(("call", "transfer", "set", "wait", "cancel", "recover", "note", "submit"))
 _LOG_RECEIPT_FIELDS = ("device", "job", "measurement_id", "done", "release_seq", "side_effects", "state_after")
 _WORLD_TARGET = "world"
 _UnifiedEnvelope, _parse_envelope, _parse_fraction = _rb.UnifiedEnvelope, _rb.parse_unified_envelope, _rb.parse_fraction
 _replay_token, _budget_delta_dict, _kbf_door_result = _rb.replay_token, _rb.budget_delta_dict, _rb.kbf_door_result
-
 
 @dataclass(frozen=True)
 class UnifiedRequest:
@@ -65,7 +66,6 @@ class UnifiedRequest:
     def arguments(self) -> dict[str, Any]:
         return json.loads(self.canonical)["arguments"]
 
-
 @dataclass
 class _UnifiedCachedRequest:
     identity: str
@@ -75,18 +75,24 @@ class _UnifiedCachedRequest:
     error: Exception | None = None
     pending_release: Any = None
 
+def _help_commands(snapshot):
+    cmds = _gm.gridion_help_commands(snapshot, _rb.unified_help_commands(UNIFIED_COMMANDS, _kp.any_unified_jobs_enabled(snapshot), set_enabled=_kp.kbf_equilibrate_enabled(snapshot)))
+    if snapshot.get("layout_id") in FULL_LAYOUT_IDS:
+        from labdojo.labworld.catalog import catalog_help
+        if snapshot.get("transport_mode") in ("auto", "direct"):
+            cmds["transfer"] = transport.usage(snapshot.get("task_version"))
+        return {**cmds, **catalog_help(snapshot["layout_id"], snapshot.get("task_version"))}
+    return cmds
+
 
 def _digest(text: str) -> str:
     return sha256(text.encode("utf-8")).hexdigest()
 
-
 def _invalid(parameter: str, message: str, fix: str) -> None:
     raise ValidationError(parameter, message, fix)
 
-
 def _exec_error(error_id: str, message: str, fix: str | None = None) -> Exception:
     return DefinedExecutionError(error_id, message, fix) if error_id in DEFINED_ERRORS else StationFault(error_id, message, fix)
-
 
 def _device_call_actions(
     adapter: Any, blank_enabled: bool = False, kbf_enabled: bool = False, kbf_eq_enabled: bool = False,
@@ -103,7 +109,6 @@ def _device_call_actions(
     actions.extend([*(["run_program"] if kbf_enabled else []), *(["equilibrate"] if (kbf_eq_enabled and adapter.official_ops) else [])])
     return sorted(actions)
 
-
 def unified_public_snapshot(session: Any, *, include_command_specs: bool = False) -> dict[str, Any]:
     """Build an S2-clean public snapshot for a unified session (zero hidden values)."""
     _ = include_command_specs
@@ -111,18 +116,23 @@ def unified_public_snapshot(session: Any, *, include_command_specs: bool = False
     world = us.world
     session.sync_unified_time_us(world.time_us)
     blank_on, kbf_on, eq_on = _rb.reader_blank_enabled(session), _kp.kbf_program_enabled(session), _kp.kbf_equilibrate_enabled(session)
-    base, w_inspect, time_s = us.public_snapshot(), world.inspect(), to_seconds(world.time_us)
+    w_inspect, time_s = world.inspect(), to_seconds(world.time_us)
+    base = us.public_snapshot(_view=w_inspect)
 
+    jobs = _rb.snapshot_unified_jobs(session)
     devices_pub: dict[str, dict[str, Any]] = {}
     for dev_id in sorted(us.adapters):
         adapter, cap, raw_dev = us.adapters[dev_id], us.device_capabilities[dev_id], w_inspect["devices"][dev_id]
         pub_state = deepcopy(base["devices"][dev_id]["public"])
-        active_job, dev_jobs = _rb.device_job_fields(session, dev_id)
+        active_job, dev_jobs = _rb.device_job_fields(session, dev_id, jobs)
         devices_pub[dev_id] = {
             "device": dev_id, "asset": cap.asset, "family": cap.family, "official_ops": cap.official_ops,
             "handoff_mode": cap.handoff_mode, "time_s": time_s, "state": str(pub_state.get("state", "idle")),
             "public_state": pub_state, "capabilities": list(cap.capabilities),
-            "call_actions": _device_call_actions(adapter, blank_on, kbf_on, eq_on), "slots": list(raw_dev["slots"]),
+            "call_actions": (sorted(cap.capabilities) if world.material_version == 2 and _fr.is_full_family_adapter(adapter)
+                             else _device_call_actions(adapter, blank_on, kbf_on, eq_on)), "slots": list(raw_dev["slots"]),
+            **_um.device_options(us, dev_id),
+            **({"zone": us.zones[dev_id]} if dev_id in us.zones else {}),
             "active_job": active_job, "jobs": dev_jobs,
         }
 
@@ -138,13 +148,13 @@ def unified_public_snapshot(session: Any, *, include_command_specs: bool = False
         slot_manual[sk] = manual
         slots_pub[pid] = {
             "slot": [owner, sid], "port_id": pid, "owner": owner, "slot_id": sid,
-            "available": bool(st.available), "occupant": st.occupant, "accepts": list(base["slots"][pid]["accepts"]),
-            "confirmed": st.uncertain_carrier is None and not st.blocked, "uncertain_carrier": st.uncertain_carrier,
-            "blocked": bool(st.blocked), "block_reason": st.block_reason,
+            **_um.metered.slot_flags(st), "accepts": list(base["slots"][pid]["accepts"]),
             "require_access_open": bool(cap_obj.require_access_open) if cap_obj is not None else False,
             "access_field": acc_field, "access_open": raw_open if isinstance(raw_open, bool) else None,
             "requires_manual_position_confirmation": manual,
         }
+        if owner in devices_pub:
+            _um.metered.project_exchange_slot(devices_pub[owner], slots_pub[pid])
 
     carriers_pub: dict[str, dict[str, Any]] = {}
     for cid in sorted(world.carrier_ids()):
@@ -159,13 +169,18 @@ def unified_public_snapshot(session: Any, *, include_command_specs: bool = False
             "requires_manual_position_confirmation": bool(sk is not None and slot_manual.get(sk, False)),
         }
 
+    if transport.carriers_enabled(us.layout_id, us.task_version):
+        from labdojo.labworld.carrier_rules import annotate
+        annotate(devices_pub, carriers_pub, version=us.task_version)
     return {
         "world_backend": UNIFIED_WORLD_BACKEND, "unified_world_schema_version": UNIFIED_WORLD_SCHEMA_VERSION,
-        "task_id": us.task_id, "task_version": us.task_version, "brief": us.brief,
+        "task_id": us.task_id, "task_version": us.task_version, "brief": us.brief, **transport.fields(us.public_manifest),
+        **({"material_version": 2} if world.material_version == 2 else {}),
+        **({"catalog_scope": _digest(session.session_id)} if us.layout_id in FULL_LAYOUT_IDS else {}),
         "layout_id": us.layout_id, "families": list(us.families), "time_s": time_s, "time_us": world.time_us,
         "sealed": bool(session.sealed), "budget_remaining": session.remaining(), "pricing": dict(session.pricing),
         "devices": devices_pub, "carriers": carriers_pub, "slots": slots_pub,
-        "locations": us.public_locations(), "inventory": {}, "jobs": _rb.snapshot_reader_jobs(session),
+        "locations": us.public_locations(), "inventory": {}, "jobs": jobs,
         **({"reader_blank_jobs": True} if blank_on else {}), **({"kbf_empty_program": True} if kbf_on else {}),
         **({"kbf_empty_equilibrate": True} if eq_on else {}), **({"shaker_empty_custody": True} if _sc.shaker_custody_enabled(session) else {}),
         **({"gridion_empty_monitor": True} if _gm.gridion_monitor_enabled(session) else {}), **({"hplc1260_empty_custody": True} if _hc.hplc1260_custody_enabled(session) else {}),
@@ -175,12 +190,10 @@ def unified_public_snapshot(session: Any, *, include_command_specs: bool = False
         **({"inert_depth_sampling": True} if _fr.inert_depth_enabled(session) else {}),
     }
 
-
 def _check_target(snapshot: Mapping[str, Any], target: str) -> str:
     if target != _WORLD_TARGET and target not in snapshot["devices"]:
         _invalid("device", "Unknown device", "use a device ID from list --kind devices or 'world'")
     return target
-
 
 def _describe_target_schema(snapshot: Mapping[str, Any], target: str, action: str | None = None) -> dict[str, Any]:
     if target == _WORLD_TARGET:
@@ -189,6 +202,7 @@ def _describe_target_schema(snapshot: Mapping[str, Any], target: str, action: st
             "confirm_carrier_slot": {"description": "Confirm the physical slot of an uncertain carrier.", "arguments": {"carrier": {"type": "string", "required": True}, "slot": {"type": "string", "required": True}}, "preconditions": "carrier is currently in uncertain state", "synchronous": True, "budget": ["actions"]},
             **_fr.extra_world_action_schemas(snapshot),
         }
+        actions = _um.world_schemas(snapshot, actions)
         if action is not None:
             if action not in actions:
                 raise UnsupportedAction("World action is unsupported", "use describe world to list available actions")
@@ -205,8 +219,10 @@ def _describe_target_schema(snapshot: Mapping[str, Any], target: str, action: st
         actions = {
             "open_tray": {"description": "Extend reader robot tray for empty microplate_96 access.", "arguments": {}, "preconditions": "reader idle", "synchronous": True, "budget": ["actions"]},
             "close_tray": {"description": "Retract reader robot tray.", "arguments": {}, "preconditions": "reader idle", "synchronous": True, "budget": ["actions"]},
-            **({"read_absorbance": _rb.reader_blank_action_schema(dev)} if _rb.reader_blank_enabled(snapshot) else {}),
+            **({"read_absorbance": _um.reader_action(snapshot, _rb.reader_blank_action_schema(dev))} if _rb.reader_blank_enabled(snapshot) else {}),
         }
+        if snapshot.get("material_version") == 2:
+            actions["open_tray"]["description"] = "Extend the reader tray for microplate_96 access."
     elif dev["asset"] == _dc.DSC2500_ASSET_ID:
         actions = _dc.dsc2500_action_schemas()
     elif dev["asset"] == KBF_ASSET_ID:
@@ -227,11 +243,9 @@ def _describe_target_schema(snapshot: Mapping[str, Any], target: str, action: st
     settings_pub = _kp.kbf_settings_schema(dev) if (dev["asset"] == KBF_ASSET_ID and _kp.kbf_equilibrate_enabled(snapshot)) else {}
     return {"device": target, "asset": dev["asset"], "family": dev["family"], "official_ops": dev["official_ops"], "handoff_mode": dev["handoff_mode"], "capabilities": list(dev["capabilities"]), "slots": list(dev["slots"]), "actions": actions, "settings": settings_pub}
 
-
 def _require_pos_count(tokens: list[str], lo: int, hi: int, usage: str) -> None:
     if not (lo <= len(tokens) <= hi) or any(t.startswith("--") for t in tokens):
         _invalid("arguments", "Incorrect positional arguments", usage)
-
 
 def _normalize_from_snapshot(snapshot: Mapping[str, Any], env: _UnifiedEnvelope) -> UnifiedRequest:
     from .request_parse import _flag_values, _json_object
@@ -246,7 +260,12 @@ def _normalize_from_snapshot(snapshot: Mapping[str, Any], env: _UnifiedEnvelope)
     except UnicodeEncodeError:
         _invalid("arguments", "Command tokens must be valid UTF-8", "use valid UTF-8 text")
 
-    cmd, rest = env.command, env.tokens[1:]
+    if env.tokens[0] == "transfer" and "transport_mode" in snapshot:
+        args = transfer.arguments(snapshot, env.tokens[1:])
+        return UnifiedRequest("transfer", canonical_json({"command": "transfer", "arguments": args}))
+    cmd, rest, catalog = _um.catalog_command(snapshot, env)
+    if catalog is not None:
+        return UnifiedRequest(cmd, canonical_json({"command": cmd, "arguments": {"catalog": catalog}}))
     if cmd == "unknown":
         raise UnsupportedAction("Unknown command", "use help to list commands")
     if cmd == "set":
@@ -304,7 +323,7 @@ def _normalize_from_snapshot(snapshot: Mapping[str, Any], env: _UnifiedEnvelope)
         elif action == "equilibrate":
             values = _kp.normalize_kbf_equilibrate_call(supplied)
         elif (target == _WORLD_TARGET and action in _fr.FULL_FAMILY_WORLD_ACTIONS) or (_fr.full_families_enabled(snapshot) and target != _WORLD_TARGET and snapshot["devices"][target]["asset"] not in (READER_ASSET_ID, KBF_ASSET_ID)):
-            values = _fd.normalize_family_call_arguments(schema, supplied)
+            values = _um.parse_family_values(snapshot, schema, supplied)
         else:
             allowed = set(schema["arguments"])
             if extra := (set(supplied) - allowed):
@@ -315,6 +334,7 @@ def _normalize_from_snapshot(snapshot: Mapping[str, Any], env: _UnifiedEnvelope)
                     _invalid(k, "Missing required parameter", f"add --{k} VALUE")
                 raw = supplied[k]
                 values[k] = _parse_fraction(raw, k) if spec["type"] == "number" else (raw if (type(raw) is str and raw and raw == raw.strip()) else _invalid(k, f"{k} must be a non-empty string", f"give a valid --{k} value"))
+        action, values = _um.validate_values(snapshot, target, action, values)
         guarded = _gm.guard_gridion_world_call(snapshot, target, action, values)
         guarded = _hc.guard_hplc_world_call(snapshot, target, action, guarded, check_occupancy=False)
         guarded = _mc.guard_mya4_world_call(snapshot, target, action, guarded, check_occupancy=False)
@@ -350,16 +370,14 @@ def _normalize_from_snapshot(snapshot: Mapping[str, Any], env: _UnifiedEnvelope)
     elif cmd == "help":
         _require_pos_count(rest, 0, 1, UNIFIED_COMMANDS["help"])
         if rest:
-            if rest[0] not in _gm.gridion_help_commands(snapshot, _rb.unified_help_commands(UNIFIED_COMMANDS, _kp.any_unified_jobs_enabled(snapshot), set_enabled=_kp.kbf_equilibrate_enabled(snapshot))):
+            if rest[0] not in _help_commands(snapshot):
                 _invalid("command", "Unknown help command", "use help to list commands")
             args["topic"] = rest[0]
     return UnifiedRequest(cmd, canonical_json({"command": cmd, "arguments": args}))
 
-
 def normalize_unified(session: Any, tokens: list[str]) -> UnifiedRequest:
     with session.lock:
         return _normalize_from_snapshot(unified_public_snapshot(session), _parse_envelope(tokens))
-
 
 def _parse_batch_frames(snapshot: Mapping[str, Any], text: str) -> list[tuple[_UnifiedEnvelope, UnifiedRequest]]:
     frames: list[tuple[_UnifiedEnvelope, UnifiedRequest]] = []
@@ -382,15 +400,15 @@ def _parse_batch_frames(snapshot: Mapping[str, Any], text: str) -> list[tuple[_U
         _invalid("text", "Batch contains no commands", "provide at least one command line")
     return frames
 
-
 _resolve_slot_port = _wp.resolve_slot_port
-
 
 def _query_from_snapshot(snapshot: Mapping[str, Any], cmd: str, args: Mapping[str, Any]) -> dict[str, Any] | None:
     if cmd == "task":
         return {"id": snapshot["task_id"], "version": snapshot["task_version"], "brief": snapshot["brief"],
+                **transport.fields(snapshot),
                 "world_backend": UNIFIED_WORLD_BACKEND, "unified_world_schema_version": UNIFIED_WORLD_SCHEMA_VERSION,
                 "layout_id": snapshot["layout_id"], "families": list(snapshot["families"]),
+                **({"material_version": 2} if snapshot.get("material_version") == 2 else {}),
                 "budget_remaining": deepcopy(snapshot["budget_remaining"]), "pricing": deepcopy(snapshot["pricing"]), "answer_type": "object"}
     if cmd == "time":
         return {"time_s": snapshot["time_s"], "time_us": snapshot["time_us"]}
@@ -399,21 +417,7 @@ def _query_from_snapshot(snapshot: Mapping[str, Any], cmd: str, args: Mapping[st
     if cmd == "status":
         return _gm.gridion_status_query(snapshot, args)
     if cmd == "list":
-        carriers = [deepcopy(snapshot["carriers"][cid]) for cid in sorted(snapshot["carriers"])]
-        available: dict[str, Any] = {
-            "world_backend": UNIFIED_WORLD_BACKEND,
-            "devices": {d: {k: deepcopy(v[k]) for k in ("asset", "family", "official_ops", "handoff_mode", "state", "slots")} for d, v in sorted(snapshot["devices"].items())},
-            "carriers": carriers, "plates": [c for c in carriers if c["format"] == "microplate_96"],
-            "ports": deepcopy(snapshot["slots"]), "slots": deepcopy(snapshot["slots"]), "locations": deepcopy(snapshot["locations"]),
-        }
-        kind = args.get("kind")
-        if kind:
-            available = {"world_backend": UNIFIED_WORLD_BACKEND, kind: available[kind]}
-        elif args.get("inventory"):
-            available = {"world_backend": UNIFIED_WORLD_BACKEND}
-        if args.get("inventory"):
-            available["inventory"] = {}
-        return available
+        return _um.list_result(snapshot, args)
     if cmd == "describe":
         target = args["device"]
         if args.get("available"):
@@ -427,33 +431,18 @@ def _query_from_snapshot(snapshot: Mapping[str, Any], cmd: str, args: Mapping[st
             return {"device": target, "asset": schema["asset"], "schema": schema, "state": _query_from_snapshot(snapshot, "read", {"device": target})}
         return _describe_target_schema(snapshot, target, args.get("action"))
     if cmd == "read":
-        target, fields = args["device"], args.get("fields")
-        if target == _WORLD_TARGET:
-            view = {"device": _WORLD_TARGET, **{k: deepcopy(snapshot[k]) for k in ("world_backend", "unified_world_schema_version", "time_s", "time_us", "families", "locations", "carriers", "slots")}}
-            avail = view
-        elif snapshot["devices"][target]["asset"] == _gm.GRIDION_ASSET_ID and not _fr.full_families_enabled(snapshot):
-            return _gm.gridion_read_view(snapshot, target, fields)
-        else:
-            view = deepcopy(snapshot["devices"][target])
-            avail = view["public_state"] | view
-        if not fields:
-            return view
-        for f in fields:
-            if f not in avail:
-                _invalid("field", f"State field {f!r} is unavailable on {target}", f"use read {target} to list fields")
-        return {"device": target, **{f: avail[f] for f in fields}}
+        return _um.read_result(snapshot, args)
     if cmd == "help":
         topic = args.get("topic")
-        cmds = _gm.gridion_help_commands(snapshot, _rb.unified_help_commands(UNIFIED_COMMANDS, _kp.any_unified_jobs_enabled(snapshot), set_enabled=_kp.kbf_equilibrate_enabled(snapshot)))
+        cmds = _help_commands(snapshot)
         return {"usage": cmds[topic]} if topic else {
             "world_backend": UNIFIED_WORLD_BACKEND, "commands": cmds,
-            "managed_target": "Use 'world' with describe/read/call (move_carrier, confirm_carrier_slot).",
+            "managed_target": _um.help_target(snapshot),
             "dry_run": "Use batch --dry-run --text ... or --dry-run with a single command for zero-side-effect projection.",
             "request_id": "--request-id ID repeats an earlier request for this caller",
             **_gm.gridion_help_extras(snapshot),
         }
     return None
-
 
 def _execute_live_call(session: Any, args: Mapping[str, Any], out: dict[str, Any]) -> dict[str, Any]:
     us, world = session.unified_session, session.unified_session.world
@@ -462,7 +451,10 @@ def _execute_live_call(session: Any, args: Mapping[str, Any], out: dict[str, Any
     if values:
         out["parameters"] = {k: {"value": v} for k, v in values.items()}
     snap = unified_public_snapshot(session)
-
+    if snap.get("material_version") == 2:
+        _describe_target_schema(snap, target, action)
+        if action in _um.metered.ACTIONS:
+            return _um.metered.execute(session, snap, target, action, values)
     if target == _WORLD_TARGET:
         if action in _fr.FULL_FAMILY_WORLD_ACTIONS:
             return _fd.execute_live_family_world_call(session, action, values, _resolve_slot_port, snap)
@@ -539,7 +531,6 @@ def _execute_live_call(session: Any, args: Mapping[str, Any], out: dict[str, Any
         raise _exec_error(exc.error_id, exc.message, exc.fix) from None
     return _kbf_door_result(target, action, world.time_s, res)
 
-
 def _finish_live_request(session: Any, req: UnifiedRequest, interface: str, out: dict[str, Any], *, request_seq: int, batch_receive_seq: int | None = None) -> tuple[dict[str, Any], Any]:
     from .visibility import public_log
 
@@ -576,7 +567,6 @@ def _finish_live_request(session: Any, req: UnifiedRequest, interface: str, out:
     assert res is not None
     return res, None
 
-
 def _log_request(
     session: Any, env: _UnifiedEnvelope, req: UnifiedRequest | None, request_id: str, interface: str, caller: str,
     *, batch_receive_seq: int | None = None, replay: _UnifiedCachedRequest | None = None, received_seq: int | None = None,
@@ -606,7 +596,6 @@ def _log_request(
     return session.log.append("request", time_s=time_s, interface=interface, request_id=request_id,
                               batch_receive_seq=batch_receive_seq, received_seq=received_seq, **data)
 
-
 def _receipt_log_fields(payload: dict[str, Any], code: int, error: Exception | None, stack: str | None,
                         session: Any, cmd: str, *, in_batch: bool, replay: bool = False) -> dict[str, Any]:
     fields: dict[str, Any] = {k: payload[k] for k in _LOG_RECEIPT_FIELDS if k in payload}
@@ -628,14 +617,14 @@ def _receipt_log_fields(payload: dict[str, Any], code: int, error: Exception | N
             fields["rejected_after_seal"] = True
     return fields
 
-
 def _dispatch_unified(
     session: Any, env: _UnifiedEnvelope, req: UnifiedRequest | None, interface: str, caller: str, request_id: str,
     *, frames: list[tuple[_UnifiedEnvelope, UnifiedRequest]] | None = None, batch_receive_seq: int | None = None,
     received_seq: int | None = None, error: Exception | None = None, stack: str | None = None,
     publish: Callable[[Receipt], bool | None] | None = None,
 ) -> tuple[Receipt, Exception | None]:
-    cmd, jobs_on, eq_on = env.command, _kp.any_unified_jobs_enabled(session), _kp.kbf_equilibrate_enabled(session)
+    cmd = req.command if req is not None else env.command
+    jobs_on, eq_on = _kp.any_unified_jobs_enabled(session), _kp.kbf_equilibrate_enabled(session)
     batch_charged = _BATCH_CHARGED_SET_JOBS if eq_on else (_BATCH_CHARGED_JOBS if jobs_on else _BATCH_CHARGED)
     mutations = _MUTATIONS_SET_JOBS if eq_on else (_MUTATIONS_JOBS if jobs_on else _MUTATIONS)
     cache_key = (caller, env.request_id) if env.request_id is not None else None
@@ -668,15 +657,18 @@ def _dispatch_unified(
         session.request_cache[cache_key] = cached
 
     out: dict[str, Any] = {"request_id": request_id}
+    if session.unified_session.layout_id in FULL_LAYOUT_IDS:
+        out["layout_id"] = session.unified_session.layout_id
     before_spent, time_before = dict(session.spent), session.exact_time()
     public_before = unified_public_snapshot(session) if (cmd in mutations or cmd == "batch") else None
     batch_items: list[dict[str, Any]] | None = None
     release_job: Any = None
     try:
         if error is None and req is not None:
-            _hc.guard_hplc_call_request(unified_public_snapshot(session), req)
-            _mc.guard_mya4_call_request(unified_public_snapshot(session), req)
-            _dc.guard_dsc2500_call_request(unified_public_snapshot(session), req)
+            if req.command == "call":
+                _hc.guard_hplc_call_request(public_before, req)
+                _mc.guard_mya4_call_request(public_before, req)
+                _dc.guard_dsc2500_call_request(public_before, req)
             if batch_receive_seq is None and cmd in batch_charged:
                 session.admit_batch()
             if cmd == "batch":
@@ -690,10 +682,12 @@ def _dispatch_unified(
                         c_reply, c_err = _dispatch_unified(session, c_env, c_req, interface, caller, c_rid, batch_receive_seq=record["receive_seq"])
                         item.update(status="ok" if c_reply.ok else "failed", receipt=c_reply.to_dict())
                         if not c_reply.ok:
-                            first_err, stop_state = c_err, unified_public_snapshot(session)
+                            first_err, stop_state = c_err, _um.state_after(unified_public_snapshot(session))
                             item["state_after"] = stop_state
                     batch_items.append(item)
                 out["result"], error = {"receive_seq": record["receive_seq"], "items": batch_items, "releases": []}, first_err
+            elif cmd == "transfer":
+                out["result"] = transfer.run(session, public_before, req.arguments, live_out=out)
             else:
                 out["result"], release_job = _finish_live_request(session, req, interface, out, request_seq=record["seq"], batch_receive_seq=batch_receive_seq)
                 if release_job is not None:
@@ -713,13 +707,13 @@ def _dispatch_unified(
     if error is not None:
         code, out["error"] = error_payload(error)
         after_pub = unified_public_snapshot(session)
-        effects: dict[str, Any] = {}
+        effects: dict[str, Any] = out.get("side_effects", {})
         if public_before is not None and not isinstance(error, SessionSealed):
             if session.exact_time() != time_before:
                 effects["time_s"] = after_pub["time_s"]
             if after_pub["locations"] != public_before["locations"]:
                 effects["locations"] = after_pub["locations"]
-        out["state_after"] = {"sealed": True} if isinstance(error, SessionSealed) else after_pub
+        out["state_after"] = {"sealed": True} if isinstance(error, SessionSealed) else _um.state_after(after_pub)
         out["side_effects"] = effects
         if cmd != "batch":
             out.pop("result", None)
@@ -748,7 +742,6 @@ def _dispatch_unified(
             if error is not None:
                 cached.error = error.with_traceback(None)
         return reply, error
-
 
 class _UnifiedDryProjection:
     """Pure public-state projection for unified dry-run (zero hidden access, zero live side effects)."""
@@ -792,6 +785,12 @@ class _UnifiedDryProjection:
 
     def _apply_call(self, args: Mapping[str, Any]) -> dict[str, Any]:
         target, action, values = args["device"], args["action"], args["values"]
+        if self.state.get("material_version") == 2:
+            _describe_target_schema(self.state, target, action)
+            if action in _um.metered.ACTIONS:
+                return _um.metered.project(self, target, action, values)
+            if action == "start_operation" and _um.generic_station(asset := self.state["devices"][target]["asset"]):
+                _um.require_seated(self.state, target, _um.station.operation_kwargs(asset, values))
         if target == _WORLD_TARGET:
             if action in _fr.FULL_FAMILY_WORLD_ACTIONS:
                 return _fd.dry_apply_family_world_call(self, action, values, _resolve_slot_port)
@@ -862,6 +861,8 @@ class _UnifiedDryProjection:
 
     def step(self, req: UnifiedRequest, *, in_batch: bool) -> dict[str, Any]:
         cmd, args, jobs_on = req.command, req.arguments, _kp.any_unified_jobs_enabled(self.state)
+        if cmd == "transfer":
+            return transfer.run(self, self.state, args)
         if cmd == "call":
             return self._apply_call(args)
         if cmd == "set":
@@ -884,7 +885,6 @@ class _UnifiedDryProjection:
         assert res is not None
         return res
 
-
 def simulate_unified_projection(
     snapshot: Mapping[str, Any], commands: list[tuple[int, UnifiedRequest, str | None]],
     *, time_limit: float | None, charge_batch: bool = False, in_batch: bool = False,
@@ -896,7 +896,7 @@ def simulate_unified_projection(
         try:
             proj.charge({"batches": 1})
         except DefinedExecutionError as exc:
-            return {"dry_run": True, "world_backend": UNIFIED_WORLD_BACKEND, "unified_world_schema_version": UNIFIED_WORLD_SCHEMA_VERSION, "items": [], "state_after": deepcopy(proj.state), "budget_delta": {}, "budget_remaining": deepcopy(proj.budget)}, exc
+            return {"dry_run": True, "world_backend": UNIFIED_WORLD_BACKEND, "unified_world_schema_version": UNIFIED_WORLD_SCHEMA_VERSION, "items": [], "state_after": deepcopy(_um.state_after(proj.state)), "budget_delta": {}, "budget_remaining": deepcopy(proj.budget)}, exc
     for idx, req, rid in commands:
         item: dict[str, Any] = {"index": idx, "command": req.command, "request_id": rid or f"dry-step-{idx}"}
         if first_err is not None:
@@ -908,9 +908,9 @@ def simulate_unified_projection(
                 item.update(status="ok", result=res, budget_delta=_budget_delta_dict(b_spent, proj.spent, b_us, proj.time_us), budget_remaining=deepcopy(proj.budget))
             except Exception as exc:
                 first_err = exc
-                item.update(status="failed", error=error_payload(exc)[1], state_after=deepcopy(proj.state))
+                item.update(status="failed", error=error_payload(exc)[1], state_after=deepcopy(_um.state_after(proj.state)))
         items.append(item)
-    return {"dry_run": True, "world_backend": UNIFIED_WORLD_BACKEND, "unified_world_schema_version": UNIFIED_WORLD_SCHEMA_VERSION, "items": items, "state_after": deepcopy(proj.state), "budget_delta": _budget_delta_dict({k: 0 for k in COUNTERS}, proj.spent, start_us, proj.time_us), "budget_remaining": deepcopy(proj.budget)}, first_err
+    return {"dry_run": True, "world_backend": UNIFIED_WORLD_BACKEND, "unified_world_schema_version": UNIFIED_WORLD_SCHEMA_VERSION, "items": items, "state_after": deepcopy(_um.state_after(proj.state)), "budget_delta": _budget_delta_dict({k: 0 for k in COUNTERS}, proj.spent, start_us, proj.time_us), "budget_remaining": deepcopy(proj.budget)}, first_err
 
 
 def dry_run_unified(session: Any, env: _UnifiedEnvelope, caller: str) -> Receipt:
@@ -953,7 +953,7 @@ def dry_run_unified(session: Any, env: _UnifiedEnvelope, caller: str) -> Receipt
     if error is not None:
         code, output["error"] = error_payload(error)
         output["side_effects"] = {}
-        output["state_after"] = {"sealed": True} if isinstance(error, SessionSealed) else (snap or unified_public_snapshot(session))
+        output["state_after"] = {"sealed": True} if isinstance(error, SessionSealed) else _um.state_after(snap or unified_public_snapshot(session))
     return Receipt(public_receipt(output), code)
 
 

@@ -85,6 +85,10 @@ from labdojo.simulator.world_deadlines import (
     seconds_to_us,
     us_to_seconds,
 )
+from labdojo.simulator._world_conversion_material import (
+    record_hte96_conversion_flows,
+    record_hte96_sample_handoff,
+)
 from labdojo.simulator.world_slots import SlotKey
 from labdojo.simulator.world_synthesis_family_adapter import (
     register_synthesis_reaction_hook,
@@ -2383,17 +2387,34 @@ class WorldHte96ReactorAdapter(_WorldSBSBatch2Base):
             )
         tx_params = dict(params or {})
         tx_params.setdefault("origin_role", "hte96_reaction_sample")
-        return world.transfer_liquid(
+        src_wname = _check_nonempty_str(source_well, name="source_well")
+        dst_id = _check_nonempty_str(dst_carrier_id, name="dst_carrier_id")
+        dst_wname = _check_nonempty_str(dst_well, name="dst_well")
+        vol_ul = _require_finite_float(volume_ul, name="volume_ul")
+        dst_before: Well | None = None
+        if world.material_version >= 2 and world.has_carrier(dst_id):
+            dst_carrier = world.get_carrier(dst_id)
+            if dst_wname in dst_carrier.plate.wells:
+                dst_before = world.clock.view(dst_carrier.plate).get(dst_wname)
+        receipt = world.transfer_liquid(
             src_id,
-            _check_nonempty_str(source_well, name="source_well"),
-            _check_nonempty_str(dst_carrier_id, name="dst_carrier_id"),
-            _check_nonempty_str(dst_well, name="dst_well"),
-            _require_finite_float(volume_ul, name="volume_ul"),
+            src_wname,
+            dst_id,
+            dst_wname,
+            vol_ul,
             instrument=instrument,
             duration_s=duration_s,
             label=label,
             params=tx_params,
         )
+        if world.material_version >= 2:
+            record_hte96_sample_handoff(
+                world,
+                device_id=self._device_id,
+                receipt=receipt,
+                dst_before=dst_before,
+            )
+        return receipt
 
     def _execute_settled_job(
         self,
@@ -2430,6 +2451,17 @@ class WorldHte96ReactorAdapter(_WorldSBSBatch2Base):
                 carrier.plate.wells[wn] = cur
             if present_all:
                 world.clock.commit_settlements(carrier.plate)
+            if world.material_version >= 2:
+                for wn, cur in updated.items():
+                    record_hte96_conversion_flows(
+                        world,
+                        device_id=self._device_id,
+                        job_id=ctx.job_id,
+                        carrier_id=carrier.id,
+                        well_name=wn,
+                        before_well=wells_view[wn],
+                        after_well=cur,
+                    )
             self._block_temperature_c = goal_t
             self._stir_rpm = 0.0
             carrier._hidden_meta["reaction_temperature_c"] = goal_t
@@ -2499,6 +2531,17 @@ class WorldHte96ReactorAdapter(_WorldSBSBatch2Base):
             carrier.plate.wells[wn] = cur
         if present_target:
             world.clock.commit_settlements(carrier.plate)
+        if world.material_version >= 2:
+            for wn, cur in updated_wells.items():
+                record_hte96_conversion_flows(
+                    world,
+                    device_id=self._device_id,
+                    job_id=ctx.job_id,
+                    carrier_id=carrier.id,
+                    well_name=wn,
+                    before_well=wells_view[wn],
+                    after_well=cur,
+                )
 
         self._runs_completed += 1
         self._block_temperature_c = final_block_t

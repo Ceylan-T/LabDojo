@@ -1,0 +1,15 @@
+[task]
+id = "labworld-transfer"
+version = "1.0.1"
+submission = "state"
+
+[budget]
+actions = 32
+moves = 16
+reads = 16
+time_s = 120
+wall_s = 600
+
+[parameters]
+carrier = "P1"
+to = "clariostar_2.tray"

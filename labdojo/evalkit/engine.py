@@ -1,11 +1,13 @@
 """Deterministic transitions. The host supplies time, the author supplies task rules."""
 
+from contextlib import nullcontext
 from fractions import Fraction
 from functools import cache
 from hashlib import sha256
 from math import isfinite
 import re
 from secrets import token_hex
+from threading import Lock
 import time
 
 from . import PROTOCOL
@@ -72,7 +74,19 @@ class Trial:
         if (not natural(self.identity["started_ms"]) or not isinstance(self.identity["trial_id"], str)
                 or not re.fullmatch("[0-9a-f]{32}", self.identity["trial_id"])):
             raise ValueError("invalid trial identity")
-        if profile is None:
+        self._world = None
+        if task.native_world:
+            if profile is not None:
+                raise ValueError("LabWorld transfer does not accept a reader profile")
+            from labdojo.labworld.runtime import WorldRuntime
+
+            self._world = WorldRuntime(seed=seed, parameters=clone(task.parameters), limits=clone(self.limits),
+                                       trial_id=self.identity["trial_id"])
+            initial = self._world.state
+            if type(initial) is not dict or type(self._world.identity) is not dict:
+                raise ValueError("invalid native world identity or state")
+            self.identity["world"] = clone(self._world.identity)
+        elif profile is None:
             initial = task.code.start(seed, clone(task.parameters))
         else:
             from labdojo.calibration.reader_profile import ReaderProfile
@@ -95,6 +109,7 @@ class Trial:
         self.status = "open"
         self.answer = None
         self.at = 0
+        self._request_lock = Lock() if self._world is not None else nullcontext()
 
     def profile_info(self):
         """Host-only provenance. Agents see the effects through normal observations and costs."""
@@ -125,20 +140,33 @@ class Trial:
         return clone({**brief, "stage": self.stage, "events": self.events,
                       "status": self.status, "budget": self.budget()})
 
-    def _action(self, action):
-        """Compute on a copy. Even a mutating step cannot spend or reveal a rejected action."""
+    def _action(self, key, action):
+        """Prepare an action without spending its budget or publishing its observation."""
         if self.identity["runtime"] != runtime_id():
             raise ValueError("runtime changed during trial")
         if not isinstance(action, dict):
             raise ValueError("action must be an object")
-        if self.used["actions"] >= self.limits["actions"]:
-            return {"ok": False, "error": "budget", "resource": "actions"}
-        try:
-            state, observation, cost = self.task.code.step(clone(self.state), clone(action))
-        except ValueError:
-            return {"ok": False, "error": "invalid_action"}
+        forbidden = RESERVED
+        if self._world is None:
+            if self.used["actions"] >= self.limits["actions"]:
+                return {"ok": False, "error": "budget", "resource": "actions"}
+            try:
+                state, observation, cost = self.task.code.step(clone(self.state), clone(action))
+            except ValueError:
+                return {"ok": False, "error": "invalid_action"}
+        else:
+            remaining = {name: self.limits[name] - used for name, used in self.used.items()}
+            seconds = self.limits["time_s"] - self._seconds
+            remaining["time_s"] = int(seconds) if seconds.denominator == 1 else float(seconds)
+            proposed = self._world.propose(key, clone(action), remaining)
+            if isinstance(proposed, dict) and proposed.get("ok") is False:
+                return clone(proposed)
+            state, observation, cost = proposed
+            if type(state) is not dict or not isinstance(cost, dict) or "actions" not in cost:
+                raise ValueError("invalid native world proposal")
+            forbidden = RESERVED - {"actions"}
         if (not isinstance(observation, dict) or not isinstance(cost, dict)
-                or not cost.keys() <= self.used.keys() - RESERVED
+                or not cost.keys() <= self.used.keys() - forbidden
                 or not all(valid_charge(k, v) for k, v in cost.items())):
             raise ValueError("invalid observation or resource charge from step")
         cost = clone({"actions": 1, **cost})
@@ -150,7 +178,22 @@ class Trial:
         event = clone({"action": action, "observation": observation, "cost": cost})
         return {"ok": True, "event": event, "_next": clone(state)}
 
+    def _seal(self, status, answer=None):
+        if self._world is not None:
+            state = clone(self._world.seal())
+            evidence = ("carrier_ports", "material_conserved", "delivered")
+            if type(state) is not dict or any(
+                    canonical(state.get(field)) != canonical(self.state.get(field)) for field in evidence):
+                raise ValueError("native world changed evidence while sealing")
+            self.state = state
+        self.answer = answer
+        self.status = status
+
     def request(self, req, *, replay_ms=None, start_adapter=None):
+        with self._request_lock:
+            return self._request(req, replay_ms, start_adapter)
+
+    def _request(self, req, replay_ms, start_adapter):
         req = clone(req)
         if not isinstance(req, dict) or not isinstance(req.get("id"), str) or not re.fullmatch(
                 r"[a-zA-Z0-9_.-]{1,128}", req["id"]):
@@ -179,20 +222,30 @@ class Trial:
             if charged == (op == "call"):
                 raise ValueError("expected one host call per decision")
         result = {"ok": True}
-        if op == "act":
-            if not isinstance(req["action"], dict):
-                raise ValueError("action must be an object")
-            if (self.elapsed() if replay_ms is None else replay_ms) < self.limits["wall_s"] * 1000:
-                result = self._action(req["action"])
-        at = self.elapsed() if replay_ms is None else replay_ms
-        if not natural(at) or at < self.at:
-            raise ValueError("invalid request time")
-        if at >= self.limits["wall_s"] * 1000:
-            self.status = "timeout"
+        deadline = self.limits["wall_s"] * 1000
+        tentative_world_action = False
+        try:
+            if op == "act":
+                if not isinstance(req["action"], dict):
+                    raise ValueError("action must be an object")
+                if (self.elapsed() if replay_ms is None else replay_ms) < deadline:
+                    tentative_world_action = self._world is not None
+                    result = self._action(key, req["action"])
+            at = self.elapsed() if replay_ms is None else replay_ms
+            if not natural(at) or at < self.at:
+                raise ValueError("invalid request time")
+            if tentative_world_action and at < deadline and result["ok"]:
+                self._world.commit()
+                tentative_world_action = False
+        finally:
+            if tentative_world_action:
+                self._world.discard()
+        if at >= deadline:
+            self._seal("timeout")
             result = {"ok": False, "error": "budget", "resource": "wall_s"}
         elif op == "call":
             if "model_calls" in self.limits and self.used["model_calls"] >= self.limits["model_calls"]:
-                self.status = "call_limit"
+                self._seal("call_limit")
                 result = {"ok": False, "error": "budget", "resource": "model_calls"}
             else:
                 # Only a successful launch commits a live call. Replay never starts a process.
@@ -215,10 +268,9 @@ class Trial:
         elif op == "stage":
             self.stage = req["name"]
         elif op == "submit":
-            self.answer = req["answer"]
-            self.status = "submitted"
+            self._seal("submitted", req["answer"])
         elif op == "finish":
-            self.status = "no_submission"
+            self._seal("no_submission")
         self.at = at
         receipt = {**result, "id": key, "status": self.status}
         row = {"at_ms": at, "request": req, "receipt": receipt}
@@ -243,6 +295,10 @@ class Trial:
                 "adapter_calls": sum(row["request"]["op"] == "call" and row["receipt"]["ok"]
                                      for row in self.journal),
                 "events": len(self.events), "requests": len(self.journal)}
+
+    def close(self):
+        if self._world is not None:
+            self._world.close()
 
     def record(self):
         data = {"identity": self.identity, "files": self.task.files, "journal": self.journal,
@@ -269,12 +325,16 @@ class Trial:
                                       or digest(identity["profile"]) != identity.get("profile_sha256")):
             raise ValueError("reader profile digest mismatch")
         run = cls(task, profile=identity.get("profile"), **{k: identity[k] for k in keys})
-        if canonical(run.identity) != canonical(identity):
-            raise ValueError("task or protocol version mismatch")
-        for row in record["journal"]:
-            if not isinstance(row, dict) or not natural(row.get("at_ms")) or "request" not in row:
-                raise ValueError("invalid journal row")
-            run.request(row["request"], replay_ms=row["at_ms"])
-        if canonical(run.record()) != canonical(record):
-            raise ValueError("replayed trial differs from recorded trial")
+        try:
+            if canonical(run.identity) != canonical(identity):
+                raise ValueError("task or protocol version mismatch")
+            for row in record["journal"]:
+                if not isinstance(row, dict) or not natural(row.get("at_ms")) or "request" not in row:
+                    raise ValueError("invalid journal row")
+                run.request(row["request"], replay_ms=row["at_ms"])
+            if canonical(run.record()) != canonical(record):
+                raise ValueError("replayed trial differs from recorded trial")
+        except BaseException:
+            run.close()
+            raise
         return run

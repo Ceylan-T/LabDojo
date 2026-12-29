@@ -13,9 +13,12 @@ from .task import EXAMPLES, MAX_BYTES, ROOT, Task, canonical, digest, init, pars
 
 def parser():
     cli = argparse.ArgumentParser(prog="labdojo eval", description=__doc__)
+    cli.epilog = ("Use labdojo eval init DIR for a declarative LabWorld task. "
+                  "See labdojo eval world --help for goals, transport modes and Harbor verification. "
+                  "Use labdojo eval init DIR --example NAME to copy a teaching example.")
     cmds = cli.add_subparsers(dest="op", required=True)
     cmds.add_parser("list", help="list the bundled examples")
-    create = cmds.add_parser("init", help="copy an editable example to a new directory")
+    create = cmds.add_parser("init", help="create a LabWorld task or copy a teaching example")
     create.add_argument("folder", type=Path)
     create.add_argument("--example", choices=EXAMPLES, default="balance")
     client.operations(cmds, local=True)
@@ -141,8 +144,74 @@ def execute(args):
     return driver.summary(storage.load(args.out, trust))
 
 
+def _world_task(args):
+    """Default to LabWorld for new packages. Keep explicit historical formats identifiable."""
+    op, *rest = args
+    if op in ("exec", "verify-harbor"):
+        return True
+    if op == "init":
+        return not any(x.split("=", 1)[0] in ("--example", "--submission") for x in rest)
+    if op not in ("check", "open", "run", "export-harbor", "verify", "metrics"):
+        return False
+    probe = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    for flag in ("--out", "--model", "--seed", "--lang", "--task", "--expected", "--agent",
+                 "--limit", "--profile", "--agent-command", "--trust-task", "--actions"):
+        probe.add_argument(flag)
+    probe.add_argument("--terminal-adapter", nargs=3)
+    probe.add_argument("folder", type=Path, nargs="?")
+    opts, _ = probe.parse_known_args(rest)
+    if op == "metrics" and opts.agent is not None:
+        return True
+    if opts.folder is None:
+        return "-h" in rest or "--help" in rest
+    if op in ("verify", "metrics"):
+        import json
+        from labdojo.evalkit.world import PROTOCOL
+        path = opts.folder / "record.json"
+        if path.is_file() and not path.is_symlink():
+            try:
+                data = json.loads(path.read_bytes())
+                return data["identity"]["protocol"] == PROTOCOL
+            except (KeyError, ValueError, TypeError, OSError, RecursionError):
+                return False
+        return False
+    path = opts.folder / "task.toml"
+    if path.is_symlink():
+        return True
+    if not path.is_file():
+        return False
+    import tomllib
+    try:
+        if path.stat().st_size > (1 << 20):
+            return True
+        cfg = tomllib.loads(path.read_text(encoding="utf-8"))
+        return "world" in cfg or ("schema_version" not in cfg and not (opts.folder / "task.py").exists())
+    except (ValueError, OSError, RecursionError):
+        return True
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else list(argv)
+    if (argv[:1] and argv[0] in ("init", "open", "check", "run", "verify", "metrics", "export-harbor")
+            and argv[1:] in (["-h"], ["--help"])):
+        from .world import cli as world
+
+        for label, command in (("LabWorld", world.parser()), ("Python templates (labdojo eval custom)", parser())):
+            print(label)
+            try:
+                command.parse_args(argv)
+            except SystemExit as exc:
+                if exc.code:
+                    raise
+        return 0
+    if argv[:1] == ["world"] or (argv and _world_task(argv)):
+        from .world import cli as world
+        return world.main(argv[1:] if argv[0] == "world" else argv)
+    if argv == ["list"]:
+        from .world import cli as world
+        ns = argparse.Namespace(op="list")
+        print(canonical({"world": world.dispatch(ns), **execute(ns)}))
+        return 0
     args = parser().parse_args(argv[1:] if argv[:1] == ["custom"] else argv)
     try:
         result = execute(args)

@@ -1,0 +1,37 @@
+# Outer rail and station approaches for the synthetic ring.
+[devices.line.parameters]
+initial_dock = "dock_hotel"
+outer_lane = ["tile_0_0", "tile_0_1", "tile_0_2", "tile_0_3", "tile_0_4", "tile_0_5", "tile_0_6", "tile_1_6", "tile_2_6", "tile_3_6", "tile_4_6", "tile_5_6", "tile_6_6", "tile_7_6", "tile_8_6", "tile_9_6", "tile_10_6", "tile_11_6", "tile_12_6", "tile_13_6", "tile_13_5", "tile_13_4", "tile_13_3", "tile_13_2", "tile_13_1", "tile_13_0", "tile_12_0", "tile_11_0", "tile_10_0", "tile_9_0", "tile_8_0", "tile_7_0", "tile_6_0", "tile_5_0", "tile_4_0", "tile_3_0", "tile_2_0", "tile_1_0"]
+
+[devices.line.parameters.docks.dock_hotel]
+approach = "tile_0_3"
+
+[devices.line.parameters.docks.dock_flex]
+approach = "tile_2_6"
+
+[devices.line.parameters.docks.dock_mda4s]
+approach = "tile_5_6"
+
+[devices.line.parameters.docks.dock_ksA]
+approach = "tile_8_6"
+
+[devices.line.parameters.docks.dock_ksB]
+approach = "tile_11_6"
+
+[devices.line.parameters.docks.dock_manual]
+approach = "tile_13_3"
+
+[devices.line.parameters.docks.dock_centrifuge]
+approach = "tile_12_0"
+
+[devices.line.parameters.docks.dock_lionheart]
+approach = "tile_10_0"
+
+[devices.line.parameters.docks.dock_xpeel]
+approach = "tile_6_0"
+
+[devices.line.parameters.docks.dock_readerA]
+approach = "tile_5_0"
+
+[devices.line.parameters.docks.dock_readerB]
+approach = "tile_1_0"

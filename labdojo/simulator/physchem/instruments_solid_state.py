@@ -174,7 +174,8 @@ class VapourSorption(Station):
             self._chamber_residual_water_mg = DVS_UNPURGED_CHAMBER_WATER_MG
         return out
 
-    def check_settings(self, settings):
+    @staticmethod
+    def check_settings(settings):
         if settings["max_stage_time"] < settings["min_stage_time"]:
             raise dc.ValidationError("max_stage_time", "max_stage_time is below min_stage_time",
                                      "raise max_stage_time")
@@ -193,6 +194,10 @@ class VapourSorption(Station):
                 "stages": stages}
 
     def _simulate(self, well, settings):
+        return self.simulate_stages(well, settings, self.rh_offset)
+
+    @staticmethod
+    def simulate_stages(well, settings, rh_offset, *, stop_s=None):
         stages, sample = [], well
         reference = solid_mass_mg(well)
         interval = settings["data_interval"]
@@ -200,9 +205,10 @@ class VapourSorption(Station):
         criterion = settings["dm_dt"]
         temperature = settings["temperature"]
         previous = None
+        used = 0.0
         for cycle in range(1, settings["cycles"] + 1):
             for index, target in enumerate(settings["rh_steps"], 1):
-                rh = max(0.0, min(98.0, target + self.rh_offset)) / 100.0
+                rh = max(0.0, min(98.0, target + rh_offset)) / 100.0
                 target_water = equilibrium_water(sample, rh)
                 tau = sorption_tau_s(sample)
                 start_water = sample.amount(WATER)
@@ -211,16 +217,25 @@ class VapourSorption(Station):
                 def mass(t):
                     return dry + target_water + (start_water - target_water) * exp(-t / tau)
 
+                if stop_s is not None:
+                    # Capture the state for each stage's independently evaluated curve.
+                    def mass(t, dry=dry, target_water=target_water, start_water=start_water, tau=tau):
+                        return dry + target_water + (start_water - target_water) * exp(-t / tau)
+
                 t, equilibrated, slope = 0.0, False, None
                 points = []
                 while True:
                     t += interval
+                    if stop_s is not None:
+                        t = min(t, stop_s - used)
                     points.append(t)
                     if t >= window:
                         slope = (mass(t) - mass(t - window)) / (window / 60.0) / reference * 100.0
                         if t >= settings["min_stage_time"] * 60.0 and abs(slope) < criterion:
                             equilibrated = True
                             break
+                    if stop_s is not None and t >= stop_s - used:
+                        break
                     if t >= settings["max_stage_time"] * 60.0:
                         break
                 branch = "desorption" if previous is not None and target < previous else "sorption"
@@ -228,6 +243,10 @@ class VapourSorption(Station):
                 stages.append({"cycle": cycle, "stage": index, "target_rh": target, "rh": rh * 100.0,
                                "duration_s": t, "equilibrated": equilibrated, "slope": slope, "branch": branch,
                                "points": points, "mass": mass, "temperature": temperature})
+                if stop_s is not None:
+                    used += t
+                    if used >= stop_s:
+                        return stages
                 sample = climate_step(sample, t, temperature, rh, True)
         return stages
 
@@ -253,37 +272,44 @@ class VapourSorption(Station):
         offset_mg = self._balance_offset_mg if (self.official_ops and not self._pan_tared) else 0.0
         residual0_mg = self._chamber_residual_water_mg if (self.official_ops and not self._chamber_purged) else 0.0
 
+        container = self.cell.containers[plan["containers"][0]]
+        before = container.well.amount(WATER)
+        temperature = self.jobs[job_id]["parameters"]["settings"]["temperature"]
+        sample, result = self.measure_stages(
+            container.well, plan["stages"], elapsed_s, temperature, self.noise,
+            offset_mg=offset_mg, residual0_mg=residual0_mg,
+        )
+        self.cell.ledger["vapour_exchange_mg"] += sample.amount(WATER) - before
+        container.well = sample
+        return None if error else result
+
+    @staticmethod
+    def measure_stages(sample, stages_plan, elapsed_s, temperature, noise, *,
+                       offset_mg=0.0, residual0_mg=0.0, material=None):
         def _baseline(total_s):
             return offset_mg + (residual0_mg * exp(-total_s / DVS_RESIDUAL_DECAY_TAU_S) if residual0_mg else 0.0)
 
-        container = self.cell.containers[plan["containers"][0]]
-        sample = container.well
         reference = solid_mass_mg(sample) + _baseline(0.0)
-        before = sample.amount(WATER)
         used, stages, kinetics, dry_mass = 0.0, [], [], None
-        for stage in plan["stages"]:
+        for stage in stages_plan:
             run = min(stage["duration_s"], elapsed_s - used)
             if run <= 0:
                 break
             for t in stage["points"]:
                 if t <= run + 1e-9:
                     kinetics.append({"time_min": round((used + t) / 60.0, 3), "target_rh": stage["target_rh"],
-                                     "mass_mg": round(stage["mass"](t) + _baseline(used + t) + self.noise(DVS_NOISE / 1000.0), 6)})
-            sample = climate_step(sample, run, stage["temperature"], stage["rh"] / 100.0, True)
+                                     "mass_mg": round(stage["mass"](t) + _baseline(used + t) + noise(DVS_NOISE / 1000.0), 6)})
+            sample = climate_step(sample, run, stage["temperature"], stage["rh"] / 100.0, True, material=material)
             used += run
             mass = solid_mass_mg(sample) + _baseline(used)
             if dry_mass is None and stage["target_rh"] == 0.0 and stage["cycle"] == 1:
                 dry_mass = mass
             stages.append({"cycle": stage["cycle"], "stage": stage["stage"], "target_rh": stage["target_rh"],
-                           "measured_rh": round(stage["rh"] + self.noise(0.05), 2), "duration_min": round(run / 60.0, 3),
-                           "mass_mg": round(mass + self.noise(DVS_NOISE / 1000.0), 6),
+                           "measured_rh": round(stage["rh"] + noise(0.05), 2), "duration_min": round(run / 60.0, 3),
+                           "mass_mg": round(mass + noise(DVS_NOISE / 1000.0), 6),
                            "dm_dt_percent_min": None if stage["slope"] is None else round(stage["slope"], 6),
                            "equilibrated": stage["equilibrated"] and run >= stage["duration_s"] - 1e-9,
                            "branch": stage["branch"]})
-        self.cell.ledger["vapour_exchange_mg"] += sample.amount(WATER) - before
-        container.well = sample
-        if error:
-            return None
         base = dry_mass if dry_mass is not None else reference
         isotherm, hygroscopicity = [], None
         for stage in stages:
@@ -292,13 +318,12 @@ class VapourSorption(Station):
                                            if dry_mass is not None else None)
             change = (stage["mass_mg"] - base) / base * 100.0
             isotherm.append({"branch": stage.pop("branch"), "target_rh": stage["target_rh"], "change_percent": round(change, 4)})
-        temperature = self.jobs[job_id]["parameters"]["settings"]["temperature"]
         eighty = [point for point in isotherm if point["branch"] == "sorption" and abs(point["target_rh"] - 80.0) <= 1.0]
         if eighty and abs(temperature - 25.0) <= 1.0:
             uptake = eighty[0]["change_percent"]
             hygroscopicity = {"class": next(name for limit, name in DVS_CLASSES if uptake < limit),
                               "uptake_percent": uptake}
-        return {"reference_mass_mg": round(reference, 6), "dry_mass_mg": None if dry_mass is None else round(dry_mass, 6),
+        return sample, {"reference_mass_mg": round(reference, 6), "dry_mass_mg": None if dry_mass is None else round(dry_mass, 6),
                 "stages": stages, "isotherm": isotherm, "kinetics": kinetics, "hygroscopicity": hygroscopicity}
 
 
@@ -536,7 +561,8 @@ class PowderDiffraction(Station):
             return {"tube_voltage_kv": self._tube_voltage_kv, "tube_current_ma": self._tube_current_ma, "standby": True}
         raise AssertionError(verb)
 
-    def check_settings(self, settings):
+    @staticmethod
+    def check_settings(settings):
         if settings["stop_angle"] <= settings["start_angle"]:
             raise dc.ValidationError("stop_angle", "stop_angle must be above start_angle", "raise stop_angle")
         if (settings["stop_angle"] - settings["start_angle"]) / settings["step_width"] > 100000:
@@ -576,13 +602,18 @@ class PowderDiffraction(Station):
                 "per_sample_s": scan + 60.0}
 
     def _pattern(self, container, settings):
-        well = container.well
+        return self.simulate_pattern(container.well, container.id, settings, self.cell.seed,
+                                     self._rng.gauss, official_ops=self.official_ops)
+
+    @staticmethod
+    def simulate_pattern(well, carrier_id, settings, seed, noise, *, official_ops=False,
+                         stop_s=None):
         power = settings["tube_voltage"] * settings["tube_current"] / 600.0
         slit_flux = 1.0
         ds_term = 0.0
         soller_term = 0.0
         mode_factor = 1.0
-        if self.official_ops:
+        if official_ops:
             ds = settings.get("divergence_slit", XRD_SLIT_RESOLUTION["ds_ref_deg"])
             soller = settings.get("soller_slit", XRD_SLIT_RESOLUTION["soller_ref_deg"])
             slit_flux = (ds / XRD_SLIT_RESOLUTION["ds_ref_deg"]) * sqrt(soller / XRD_SLIT_RESOLUTION["soller_ref_deg"])
@@ -596,9 +627,11 @@ class PowderDiffraction(Station):
         step = settings["step_width"]
         count_s = step / settings["scan_speed"] * 60.0
         n = int(round((settings["stop_angle"] - settings["start_angle"]) / step)) + 1
+        if stop_s is not None:
+            n = min(n, int(stop_s / count_s))
         angles = [settings["start_angle"] + i * step for i in range(n)]
         sd = XRD_ORIENTATION["spin" if settings["sample_spin"] else "static"]
-        orient = Random(f"{self.cell.seed}:{container.id}:orientation")
+        orient = Random(f"{seed}:{carrier_id}:orientation")
         lines = []
         for name, peaks in XRD_PEAKS.items():
             share = solids.get(name, 0.0) / total if total else 0.0
@@ -616,7 +649,7 @@ class PowderDiffraction(Station):
                 x = (angle - position) / (fwhm / 2)
                 rate += height * fill * (0.5 / (1 + x * x) + 0.5 * exp(-0.6931 * x * x))
             expected = rate * power * slit_flux * count_s
-            counts.append(max(0, int(round(expected + self._rng.gauss(0.0, sqrt(max(expected, 1e-9)))))))
+            counts.append(max(0, int(round(expected + noise(0.0, sqrt(max(expected, 1e-9)))))))
         return angles, counts, count_s
 
     @staticmethod

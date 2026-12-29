@@ -200,7 +200,11 @@ class ExtraDevice(ad.AnalyticalDevice):
         if total > entry["volume_ul"] > 0:
             share = entry["volume_ul"] / total
             injected = {name: item.amount * share for name, item in taken.items()}
-            book(self._ledger["waste"], {name: item.amount - injected[name] for name, item in taken.items()})
+            flushed = {name: item.amount - injected[name] for name, item in taken.items()}
+            book(self._ledger["waste"], flushed)
+            if self._material_sink is not None:
+                entry["_material_draw_components"] = taken
+                entry["_material_draw_routes"] = [("inlet_flush", "waste", 1 - share, flushed)]
             return sample_state.components(injected)
         return taken
 

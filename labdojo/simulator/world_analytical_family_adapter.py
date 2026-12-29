@@ -37,8 +37,10 @@ Design guarantees:
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
+from functools import partial
 from math import isfinite
 import tomllib
 from types import MappingProxyType
@@ -367,8 +369,12 @@ class _CarrierBackedVial(ad.Vial):
 
     @property
     def well(self) -> Well:
-        carrier = self._world.get_carrier(self._carrier_id)
-        return carrier.plate.wells.get("A1", Well(0.0, 0.0))
+        plate = self._world.get_carrier(self._carrier_id).plate
+        clock = self._world.clock
+        # Use the same event-time state that the setter commits, including the sub-step tail.
+        if self._world.material_version >= 2 and plate.id in clock.tracked():
+            return clock.view(plate).get("A1", Well(0.0, 0.0))
+        return plate.wells.get("A1", Well(0.0, 0.0))
 
     @well.setter
     def well(self, value: Well) -> None:
@@ -855,6 +861,23 @@ class WorldAnalyticalDeviceAdapter:
         if self._gc_adapter is not None:
             self._gc_adapter._inner.lineage = self._world.lineage
 
+    @contextmanager
+    def _record_job_material(self, job_id: str):
+        world = self._require_world()
+        if world.material_version < 2:
+            yield
+            return
+        devices = [self._inner]
+        if self._gc_adapter is not None:
+            devices.append(self._gc_adapter._inner)
+        try:
+            for device in devices:
+                device._material_sink = partial(world.record_material_flow, device_id=device.id, job_id=job_id)
+            yield
+        finally:
+            for device in devices:
+                del device._material_sink
+
     def _sync_inner_positions(self) -> None:
         """Ensure inner analytical device positions hold live carrier-backed proxies for seated carriers."""
         world = self._require_world()
@@ -1157,8 +1180,16 @@ class WorldAnalyticalDeviceAdapter:
         self._engine.time_s = float(world.time_s)
         self._inner._time_s = float(world.time_s)
 
+        world_job_id = f"{self._device_id}:job-{self._job_counter + 1}"
+        if world.material_version >= 2:
+            if job_id is not None:
+                world_job_id = _check_nonempty_str(job_id, name="job_id")
+            if world.has_job(world_job_id):
+                raise AnalyticalFamilyAdapterError("CommandRejected", f"Job {world_job_id!r} is already registered",
+                                                   "use a unique job_id")
         try:
-            started = self._engine.call(self._asset_id, cmd, args)
+            with self._record_job_material(world_job_id):
+                started = self._engine.call(self._asset_id, cmd, args)
         except dc.ValidationError as exc:
             raise AnalyticalFamilyAdapterError("InvalidParameter", str(exc)) from None
         except (dc.DefinedExecutionError, DeviceFault) as exc:
@@ -1171,7 +1202,8 @@ class WorldAnalyticalDeviceAdapter:
         deadline_us = max(world.time_us, seconds_to_us(expected_finish_s))
 
         self._job_counter += 1
-        world_job_id = _check_nonempty_str(job_id, name="job_id") if job_id is not None else f"{self._device_id}:job-{self._job_counter}"
+        if world.material_version < 2 and job_id is not None:
+            world_job_id = _check_nonempty_str(job_id, name="job_id")
         ctx = _ActiveAnalyticalJob(
             world_job_id=world_job_id,
             inner_job_id=inner_job_id,
@@ -1233,7 +1265,8 @@ class WorldAnalyticalDeviceAdapter:
         self._sync_lineage()
         self._sync_inner_positions()
         self._engine.time_s = max(self._engine.time_s, target_s)
-        self._inner.advance_to(target_s)
+        with self._record_job_material(ctx.world_job_id):
+            self._inner.advance_to(target_s)
         if self._gc_adapter is not None:
             self._gc_adapter._engine.time_s = max(self._gc_adapter._engine.time_s, target_s)
             self._gc_adapter._inner._time_s = max(self._gc_adapter._inner._time_s, target_s)
@@ -1278,7 +1311,8 @@ class WorldAnalyticalDeviceAdapter:
         self._sync_inner_positions()
         now_s = float(world.time_s)
         self._engine.time_s = now_s
-        cancelled = self._inner.cancel(now_s=now_s)
+        with self._record_job_material(ctx.world_job_id):
+            cancelled = self._inner.cancel(now_s=now_s)
         cancelled["job_id"] = ctx.world_job_id
         cancelled["device_id"] = self._device_id
         cancelled["asset_id"] = self._asset_id

@@ -23,6 +23,8 @@ import tomllib
 from typing import Generator
 
 from labdojo.paths import ROOT
+from labdojo.labworld import DEFAULT_LAYOUT_ID, FULL_LAYOUT_IDS
+from labdojo.labworld.layout import full_scenario_path
 from labdojo.simulator import liquid_model, pipetting, run_workcell as _run_workcell, sample_clock
 from labdojo.simulator.device_commands import DefinedExecutionError
 from labdojo.simulator.run_workcell import Workcell, load_toml
@@ -111,7 +113,7 @@ def validate_legacy_layout(layout):
         raise UnifiedWorldConfigError("InvalidConfig", "Invalid layout schema")
 
 
-DEFAULT_SCENARIO = ROOT / "examples" / "preview.toml"
+DEFAULT_SCENARIO = full_scenario_path(DEFAULT_LAYOUT_ID)
 COUNTERS = ("actions", "reads", "moves", "recovery_attempts", "time_s", "tips", "inventory", "batches")
 PILOT_ASSETS = frozenset(("liquid_handler", "plate_mover", "absorbance_reader", "rgb_imager", "plate_shaker"))
 CLOSE_REASONS = frozenset(("submitted", "disconnected", "timeout", "budget_exhausted", "internal_error"))
@@ -771,14 +773,19 @@ def init_unified_session(session_obj, scenario_input, *, session_id=None, source
     if budget_err or limits is None or pricing is None:
         raise UnifiedWorldConfigError("InvalidConfig", "Invalid [public.budget] or [public.pricing] configuration")
 
+    from labdojo.labworld.transport import fields as transport_fields
+
     hm = built.host_input_manifest
-    eval_ver = cli_evaluation_version()
+    material = built.world.material_version == 2
+    eval_ver = _fingerprint.material_evaluation_version() if material else cli_evaluation_version()
     log_manifest = {
+        **({"material_version": 2} if material else {}), **transport_fields(hm),
         "world_backend": UNIFIED_WORLD_BACKEND,
         "unified_world_schema_version": UNIFIED_WORLD_SCHEMA_VERSION,
         "world_backend_source": hm["world_backend_source"],
         "fingerprint_algorithm": "sha256-path-nul-file-sha256",
-        "fingerprint_files": _resolve_imported("cli_fingerprint_files", _fingerprint)(),
+        "fingerprint_files": (_fingerprint.material_fingerprint_files() if material
+                              else _resolve_imported("cli_fingerprint_files", _fingerprint)()),
         "evaluation_version": eval_ver,
         "task_id": built.task_id, "task_version": built.task_version,
         "layout_id": built.layout_id, "layout_ref": hm["layout_ref"],
@@ -805,6 +812,9 @@ def init_unified_session(session_obj, scenario_input, *, session_id=None, source
         built=built, schema_version=UNIFIED_WORLD_SCHEMA_VERSION,
         limits=limits, pricing=pricing, hidden_config=built.host_hidden_config, log=log,
     )
+    if built.layout_id in FULL_LAYOUT_IDS:
+        from labdojo.labworld.layout import prepare_full
+        prepare_full(session_obj, seed=_unified_log_seed(built.host_hidden_config["seed"]))
 
 
 def _json_safe_value(value):

@@ -67,6 +67,7 @@ from labdojo.simulator.world_plate_washer_empty_adapter import WorldPlateWasherE
 from labdojo.simulator.world_reader_adapter import WorldAbsorbanceReaderAdapter
 from labdojo.simulator.world_shaker_adapter import WorldPlateShakerAdapter
 from labdojo.simulator.world_slots import OCCUPIED, SlotKey, TransferReceipt
+from labdojo.simulator import world_workcell_station_material as station_material
 
 
 PHASE3A_WORKCELL_DEVICE_IDS: tuple[str, ...] = (
@@ -755,6 +756,14 @@ class WorldWorkcellStationAdapter:
                 )
             slot_keys = tuple((self._device_id, sid) for sid in self._slot_ids)
         else:
+            if self._asset_id == "plate_washer" and world.material_version >= 2:
+                for slot_id in ("wash_buffer", "wash_waste"):
+                    self._capabilities[slot_id] = SlotCapability(
+                        slot_id=slot_id, accepted_formats=("reagent_bottle", "reagent_reservoir"),
+                        allow_while_running=False, allow_unload_while_faulted=True,
+                    )
+                    self._positions[slot_id] = None
+                self._slot_ids = tuple(self._capabilities)
             slot_keys = world.register_device(self._device_id, self, conditions=self._conditions)
         self._world = world
         self._slot_keys = tuple(slot_keys)
@@ -1045,6 +1054,28 @@ class WorldWorkcellStationAdapter:
         deadline_us = started_us + dur_us
         deadline_s = us_to_seconds(deadline_us)
 
+        material_plan = None
+        if world.material_version >= 2 and op_name in station_material.OPERATIONS.get(self._asset_id, ()):
+            sample_slot = "autosampler" if self._asset_id == "powder_dosing_station" else "nest"
+            if sid != sample_slot:
+                raise WorkcellStationAdapterError("InvalidParameter", f"{op_name} requires the {sample_slot} slot")
+            if dur_us == 0:
+                raise WorkcellStationAdapterError("InvalidParameter", "Duration must span at least one clock tick")
+            if any(value is not None for value in (temperature_c, relative_humidity, rcf_g, resuspend_efficiency, seal)):
+                raise WorkcellStationAdapterError("InvalidParameter", "Station operation does not accept generic effects")
+            prospective_id = (_check_nonempty_str(job_id, name="job_id") if job_id is not None
+                              else f"{self._device_id}/{op_name}-{self._job_seq + 1}")
+            if world.has_job(prospective_id):
+                raise WorkcellStationAdapterError("CommandRejected", "Job ID already exists")
+            if params is not None and not isinstance(params, Mapping):
+                raise WorkcellStationAdapterError("InvalidParameter", "Operation parameters must be a mapping")
+            try:
+                material_plan = station_material.PLANS[self._asset_id].prepare(
+                    world, self, world.get_carrier(cid), params or {},
+                )
+            except station_material.MaterialOperationError as exc:
+                raise WorkcellStationAdapterError(exc.code, str(exc)) from None
+
         if temperature_c is not None:
             self._temperature_c = float(temperature_c)
         if relative_humidity is not None:
@@ -1076,6 +1107,7 @@ class WorldWorkcellStationAdapter:
                 "seal": seal,
                 "temperature_c": self._temperature_c,
                 "relative_humidity": self._relative_humidity,
+                "material": material_plan,
             },
             fault_us=fault_us,
             fault_code=armed.error_code if armed is not None else None,
@@ -1139,6 +1171,10 @@ class WorldWorkcellStationAdapter:
             "elapsed_s": round(used_s, 3),
         }
         hid_truth: dict[str, Any] = {}
+        material_plan = ctx.plan.get("material")
+        if material_plan is not None:
+            observed, hid_truth = material_plan.finish(world, self._device_id, ctx.job_id, self._balance_zeroed)
+            return pub_result | observed, hid_truth
         cid = ctx.carrier_id
         if world is None or cid is None or not world.has_carrier(cid):
             return pub_result, hid_truth
@@ -1262,8 +1298,11 @@ class WorldWorkcellStationAdapter:
         used_s = max(0.0, min(ctx.planned_duration_s, us_to_seconds(finished_us - ctx.started_us)))
         pub_result: dict[str, Any] | None = None
         hid_truth: dict[str, Any] = {}
-        if status != "failed":
-            pub_result, hid_truth = self._apply_completion_physics(ctx, used_s)
+        if status == "completed" or (status != "failed" and ctx.plan.get("material") is None):
+            try:
+                pub_result, hid_truth = self._apply_completion_physics(ctx, used_s)
+            except station_material.MaterialOperationError as exc:
+                status, error = "failed", exc.code
         ctx.settled = True
         self._active_job = None
         self._last_step_s = max(self._last_step_s, us_to_seconds(finished_us))
@@ -1299,7 +1338,7 @@ class WorldWorkcellStationAdapter:
         if ctx is None or ctx.job_id != job.job_id or ctx.settled:
             raise WorkcellStationAdapterError("CommandRejected", f"no matching active job {job.job_id!r}", "check state")
         rec = self._settle_ctx(ctx, status="completed", finished_us=due_us, error=None)
-        return SettlementOutcome(status="completed", result=rec)
+        return SettlementOutcome(status=rec["status"], result=rec)
 
     def cancel(self, job_id: str | None = None, *, status: Literal["cancelled", "stopped"] = "cancelled") -> dict[str, Any]:
         world = self._require_world()

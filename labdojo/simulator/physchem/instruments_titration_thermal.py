@@ -276,14 +276,30 @@ class OmnisTitrator(Station):
         return 400.0 - NERNST_MV * ph
 
     def _simulate(self, verb, container, settings):
-        well, aux = container.well, settings["auxiliary_volume"]
+        return self.simulate_titration(
+            verb, container.well, container.weighed_mg, settings, self.noise,
+            official_ops=self.official_ops, calibrated_ph=self._calibrated_ph,
+            titer_determined=self._titer_determined, primed=self._burette_primed,
+            bubble_ml=self._bubble_ml, electrode_conditioned=self._electrode_conditioned,
+        )
+
+    @staticmethod
+    def simulate_titration(verb, well, weighed_mg, settings, noise, *, official_ops=False,
+                           calibrated_ph=False, titer_determined=False, primed=True,
+                           bubble_ml=0.0, electrode_conditioned=True, stop_s=None):
+        aux = settings["auxiliary_volume"]
+
+        def potential(ph):
+            if official_ops and not calibrated_ph:
+                return (400.0 + OMNIS_UNCALIBRATED_E0_OFFSET_MV) - (NERNST_MV * OMNIS_UNCALIBRATED_SLOPE_FACTOR) * ph
+            return 400.0 - NERNST_MV * ph
         nominal_c = settings["titrant_concentration"]
-        actual_c = nominal_c * OMNIS_UNTITERED_FACTOR if self.official_ops else nominal_c
-        bubble_ml = self._bubble_ml if self.official_ops and not self._burette_primed else 0.0
+        actual_c = nominal_c * OMNIS_UNTITERED_FACTOR if official_ops else nominal_c
+        bubble_ml = bubble_ml if official_ops and not primed else 0.0
         tau = OMNIS_ELECTRODE_TAU_S
-        if self.official_ops:
+        if official_ops:
             tau *= (OMNIS_STIRRER_REF / settings["stirrer_speed"]) ** 0.7
-            if not self._electrode_conditioned:
+            if not electrode_conditioned:
                 tau *= OMNIS_UNCONDITIONED_TAU_MULT
         drift = settings["signal_drift"]
 
@@ -293,13 +309,15 @@ class OmnisTitrator(Station):
             needed = tau * log(max(1.0, abs(delta_mv) * 60.0 / (tau * drift)))
             return min(settings["max_waiting_time"], max(settings["min_waiting_time"], needed))
 
-        base = {"sample_mass_mg": container.weighed_mg}
+        base = {"sample_mass_mg": weighed_mg}
         if verb == "measure":
-            ph = self.sample_ph(well, aux, 0.0, 0.0)
-            equilibrium = self._potential(ph)
-            start = self._potential(7.0)
+            ph = OmnisTitrator.sample_ph(well, aux, 0.0, 0.0)
+            equilibrium = potential(ph)
+            start = potential(7.0)
             t = wait_for(equilibrium - start)
-            measured = equilibrium + (start - equilibrium) * exp(-t / tau) + self.noise(OMNIS_NOISE_MV)
+            if stop_s is not None and settings["pause"] + t > stop_s:
+                return base | {"status": "time_limit", "ph": None, "potential_mv": None, "duration_s": stop_s}
+            measured = equilibrium + (start - equilibrium) * exp(-t / tau) + noise(OMNIS_NOISE_MV)
             return base | {"status": "ok", "ph": round((400.0 - measured) / NERNST_MV, 3),
                            "potential_mv": round(measured, 1), "duration_s": round(settings["pause"] + t, 3)}
         capacity_ml = CONTAINER_FORMATS["titration_beaker"][1] / 1000.0
@@ -310,22 +328,25 @@ class OmnisTitrator(Station):
         min_inc = settings["min_increment"] / 1000.0
         max_inc = settings["cylinder_volume"] / 20.0
         volume, time_s = 0.0, settings["pause"]
-        reading = self._potential(self.sample_ph(well, aux, 0.0, 0.0))
+        reading = potential(OmnisTitrator.sample_ph(well, aux, 0.0, 0.0))
         curve = [{"volume_ml": 0.0, "ph": None, "potential_mv": reading, "time_s": time_s}]
         slope, status = None, "stop_volume"
         while volume < stop_volume - 1e-12:
             step = min_inc if slope is None else min(max_inc, max(min_inc, target_mv / max(abs(slope), 1e-9)))
             step = min(step, stop_volume - volume)
-            volume += step
-            effective_vol = max(0.0, volume - bubble_ml)
-            equilibrium = self._potential(self.sample_ph(well, aux, actual_c * effective_vol, effective_vol))
+            effective_vol = max(0.0, volume + step - bubble_ml)
+            equilibrium = potential(OmnisTitrator.sample_ph(well, aux, actual_c * effective_vol, effective_vol))
             wait = max(step / max_rate, wait_for(equilibrium - reading))
-            new = equilibrium + (reading - equilibrium) * exp(-wait / tau) + self.noise(OMNIS_NOISE_MV)
+            if stop_s is not None and time_s + wait > stop_s:
+                status = "time_limit"
+                break
+            volume += step
+            new = equilibrium + (reading - equilibrium) * exp(-wait / tau) + noise(OMNIS_NOISE_MV)
             time_s += wait
             slope = (new - reading) / step
             reading = new
             curve.append({"volume_ml": volume, "ph": None, "potential_mv": reading, "time_s": time_s})
-            if len(self._endpoints(curve, settings, final=False)) >= settings["stop_ep"]:
+            if len(OmnisTitrator._endpoints(curve, settings, final=False)) >= settings["stop_ep"]:
                 status = "ok"
                 break
             if len(curve) > 5000:
@@ -337,14 +358,17 @@ class OmnisTitrator(Station):
             point["potential_mv"] = round(point["potential_mv"], 2)
             point["volume_ml"] = round(point["volume_ml"], 5)
             point["time_s"] = round(point["time_s"], 2)
-        used_c = actual_c if (self.official_ops and self._titer_determined) else nominal_c
-        endpoints = self._endpoints(curve, settings, final=True)
+        used_c = actual_c if (official_ops and titer_determined) else nominal_c
+        if stop_s is not None:
+            base["_titrant_ml"] = volume
+        endpoints = OmnisTitrator._endpoints(curve, settings, final=True)
         for index, ep in enumerate(endpoints, 1):
             ep["ep"] = index
             ep["titrant_mmol"] = round(ep["volume_ml"] * used_c, 6)
         return base | {"status": status, "curve": curve, "endpoints": endpoints, "duration_s": round(time_s, 3)}
 
-    def _endpoints(self, curve, settings, final):
+    @staticmethod
+    def _endpoints(curve, settings, final):
         if len(curve) < 5:
             return []
         volumes = [p["volume_ml"] for p in curve]
@@ -600,20 +624,26 @@ class KarlFischerOven(Station):
         return {"containers": containers, "duration_s": total, "runs": runs, "drift": drift}
 
     def _simulate(self, container, settings, drift, *, steady_drift=None):
-        well = container.well
+        return self.simulate_water(
+            container.well, container.weighed_mg, settings, drift, self.noise,
+            steady_drift=steady_drift, official_ops=self.official_ops,
+        )
+
+    @staticmethod
+    def simulate_water(well, weighed_mg, settings, drift, noise, *, steady_drift=None,
+                       official_ops=False, stop_s=7200.0, material=None):
         temperature = settings["oven_temperature"]
         lag = KF_GAS_LAG_S * 50.0 / settings["gas_flow"]
         max_rate, min_rate = KF_RATES[settings["titration_rate"]]
-        dt = 1.0
         arrived_total, titrated, sample = 0.0, 0.0, well
         pipe = 0.0
-        released_log = []
         t, curve = 0.0, []
         evolved_sum = {}
         end = None
         hold = 0.0
-        while t < 7200.0:
-            sample, evolved = heat_step(sample, dt, temperature)
+        while t < min(stop_s, 7200.0):
+            dt = min(1.0, min(stop_s, 7200.0) - t)
+            sample, evolved = heat_step(sample, dt, temperature, material=material)
             for key, value in evolved.items():
                 evolved_sum[key] = evolved_sum.get(key, 0.0) + value
             pipe += (evolved.get("water", 0.0) + evolved.get("decomposition_water", 0.0)) * 1000.0
@@ -626,9 +656,9 @@ class KarlFischerOven(Station):
             titrated += step
             t += dt
             measured_drift = (step / dt) * 60.0 + drift
-            if int(t) % 10 == 0:
+            if abs(t - round(t)) < 1e-9 and round(t) % 10 == 0:
                 curve.append({"time_s": t, "water_ug": round(titrated + drift * t / 60.0, 2),
-                              "drift_ug_min": round(measured_drift + self.noise(0.2), 2)})
+                              "drift_ug_min": round(measured_drift + noise(0.2), 2)})
             if t < settings["extraction_time"]:
                 continue
             criterion = settings["stop_criterion"]
@@ -644,10 +674,10 @@ class KarlFischerOven(Station):
                 break
         end = t if end is None else end
         raw = titrated + drift * end / 60.0
-        auto_drift = drift if not self.official_ops or steady_drift is None else steady_drift
+        auto_drift = drift if not official_ops or steady_drift is None else steady_drift
         correction = {"auto": auto_drift, "manual": settings["drift_value"], "off": 0.0}[settings["drift_correction"]]
-        water = raw - correction * end / 60.0 + self.noise(0.5)
-        mass = container.weighed_mg
+        water = raw - correction * end / 60.0 + noise(0.5)
+        mass = weighed_mg
         return {"sample_mass_mg": mass, "water_ug": round(water, 2),
                 "water_percent": round(water / (mass * 1000.0) * 100.0, 4) if mass else None,
                 "charge_c": round(raw / 1000.0 / WATER_MG_PER_COULOMB, 4),
@@ -826,7 +856,8 @@ class MeltingPoint(Station):
         indicated_c = start_c + elapsed_ramp_s * rate_c_min / 60.0
         return round(min(indicated_c, end_c), 2)
 
-    def check_settings(self, settings):
+    @staticmethod
+    def check_settings(settings):
         if settings["end_temperature"] <= settings["start_temperature"]:
             raise dc.ValidationError("end_temperature", "end_temperature must be above start_temperature",
                                      "raise end_temperature or lower start_temperature")
@@ -883,52 +914,63 @@ class MeltingPoint(Station):
             return {"standard": plan["standard"], "temp_verified": self._temp_verified,
                     "temperature_offset_c": 0.0 if self._temp_verified else round(-MP70_UNCALIBRATED_OFFSET_C, 2)}
         temp_offset = MP70_UNCALIBRATED_OFFSET_C if (self.official_ops and not self._temp_verified) else 0.0
-        start, end, rate = settings["start_temperature"], settings["end_temperature"], settings["heating_rate"] / 60.0
-        ramp_s = max(0.0, min(elapsed_s - settings["waiting_time"], (end - start) / rate))
-        dt = min(5.0, 0.02 / rate)
         out = []
         for position, container_id in zip(plan["positions"], plan["containers"], strict=True):
             container = self.cell.containers[container_id]
-            well = container.well
-            d = particle_size_um(well)
-            tau = MP70_LAG[0] + MP70_LAG[1] * d / 50.0
-            width = MP70_WIDTH[0] + MP70_WIDTH[1] * d
-            sample = well
-            sample, evolved = heat(sample, settings["waiting_time"], start + temp_offset)
-            melted, degraded, onset, clear = 0.0, 0.0, None, None
-            curve, next_point = [], start
-            t = 0.0
-            initial_solids = sum(sample.amount(name) for name in DECOMPOSING) or 1.0
-            while t < ramp_s - 1e-9:
-                h = min(dt, ramp_s - t)
-                t += h
-                furnace = start + rate * t
-                sample_c = furnace + temp_offset - rate * tau * (1 - exp(-t / tau))
-                sample, more = heat_step(sample, h, sample_c)
-                for key, value in more.items():
-                    evolved[key] = evolved.get(key, 0.0) + value
-                degraded = 1 - sum(sample.amount(name) for name in DECOMPOSING) / initial_solids
-                melted = max(melted, self.melt_fraction(well, sample_c, width))
-                transmission = max(0.0, min(1.0, (0.05 + 0.9 * melted) * (1 - 0.85 * degraded)))
-                criterion = (transmission - 0.05) / 0.9
-                if criterion >= 0.1 and onset is None:
-                    onset = round(furnace, 1)
-                if criterion >= 0.9 and clear is None:
-                    clear = round(furnace, 1)
-                if furnace >= next_point - 1e-9:
-                    curve.append({"temperature_c": round(furnace, 2),
-                                  "transmission": round(min(1.0, max(0.0, transmission + self.noise(0.002))), 4)})
-                    next_point += 0.1
+            sample, evolved, result = self.simulate_capillary(
+                container.well, settings, elapsed_s, self.noise, temp_offset=temp_offset,
+            )
             self.cell.add_evolved(evolved)
             self.cell.to_waste(container_id, sample, contents=True, instrument=self.device_id,
                                time_s=self.jobs[job_id]["started_s"])
             container.well = Well(0.0, 0.0)
-            out.append({"position": position, "container_id": container_id, "onset_c": onset, "melting_point_c": clear,
-                        "melting_range_c": round(clear - onset, 1) if onset is not None and clear is not None else None,
-                        "curve": curve})
+            out.append({"position": position, "container_id": container_id, **result})
         if error:
             return None
         return {"capillaries": out, "heating_rate_c_min": settings["heating_rate"]}
+
+
+    @staticmethod
+    def simulate_capillary(well, settings, elapsed_s, noise, *, temp_offset=0.0, material=None):
+        start, end, rate = settings["start_temperature"], settings["end_temperature"], settings["heating_rate"] / 60.0
+        ramp_s = max(0.0, min(elapsed_s - settings["waiting_time"], (end - start) / rate))
+        dt = min(5.0, 0.02 / rate)
+        d = particle_size_um(well)
+        tau = MP70_LAG[0] + MP70_LAG[1] * d / 50.0
+        width = MP70_WIDTH[0] + MP70_WIDTH[1] * d
+        sample = well
+        if material is None:
+            sample, evolved = heat(sample, settings["waiting_time"], start + temp_offset)
+        else:
+            waiting = min(elapsed_s, settings["waiting_time"])
+            sample, evolved = heat_step(sample, waiting, start + temp_offset, material=material)
+        melted, degraded, onset, clear = 0.0, 0.0, None, None
+        curve, next_point = [], start
+        t = 0.0
+        initial_solids = sum(sample.amount(name) for name in DECOMPOSING) or 1.0
+        while t < ramp_s - 1e-9:
+            h = min(dt, ramp_s - t)
+            t += h
+            furnace = start + rate * t
+            sample_c = furnace + temp_offset - rate * tau * (1 - exp(-t / tau))
+            sample, more = heat_step(sample, h, sample_c, material=material)
+            for key, value in more.items():
+                evolved[key] = evolved.get(key, 0.0) + value
+            degraded = 1 - sum(sample.amount(name) for name in DECOMPOSING) / initial_solids
+            melted = max(melted, MeltingPoint.melt_fraction(well, sample_c, width))
+            transmission = max(0.0, min(1.0, (0.05 + 0.9 * melted) * (1 - 0.85 * degraded)))
+            criterion = (transmission - 0.05) / 0.9
+            if criterion >= 0.1 and onset is None:
+                onset = round(furnace, 1)
+            if criterion >= 0.9 and clear is None:
+                clear = round(furnace, 1)
+            if furnace >= next_point - 1e-9:
+                curve.append({"temperature_c": round(furnace, 2),
+                              "transmission": round(min(1.0, max(0.0, transmission + noise(0.002))), 4)})
+                next_point += 0.1
+        return sample, evolved, {"onset_c": onset, "melting_point_c": clear,
+                                 "melting_range_c": round(clear - onset, 1) if onset is not None and clear is not None else None,
+                                 "curve": curve}
 
 
 # ================================================================ CHEM-132 TA Instruments TGA 5500
@@ -1296,7 +1338,8 @@ class ThermoGravimetric(Station):
             return {"standby": True, "equilibrated": False}
         raise AssertionError(verb)
 
-    def check_settings(self, settings):
+    @classmethod
+    def check_settings(cls, settings):
         current = settings["equilibrate_temperature"]
         for index, segment in enumerate(settings["segments"]):
             if segment["type"] == "ramp":
@@ -1307,7 +1350,7 @@ class ThermoGravimetric(Station):
         if settings["pan_type"] == "aluminum" and current > 600:
             raise dc.ValidationError("segments", "aluminium pans are limited to 600 °C",
                                      "lower the final target or use a platinum or ceramic pan")
-        if self._program_s(settings) / settings["sampling_interval"] > 20000:
+        if cls._program_s(settings) / settings["sampling_interval"] > 20000:
             raise dc.ValidationError("sampling_interval", "the method would record more than 20000 points",
                                      "use a longer sampling_interval")
 
@@ -1347,7 +1390,8 @@ class ThermoGravimetric(Station):
         return {"containers": containers, "positions": list(args["positions"]), "duration_s": per_sample * len(containers),
                 "per_sample_s": per_sample, "program_s": program}
 
-    def _profile(self, settings):
+    @staticmethod
+    def _profile(settings):
         """[(start_s, end_s, start_c, rate_c_s)] pieces of the program."""
         pieces, t, current = [], 0.0, settings["equilibrate_temperature"]
         for segment in settings["segments"]:
@@ -1362,32 +1406,42 @@ class ThermoGravimetric(Station):
         return pieces
 
     def _run(self, container, settings, run_s):
-        well = container.well
-        initial = solid_mass_mg(well)
-        lag = TGA_FLOW_LAG * 25.0 / settings["sample_purge_flow"]
         trap = self.official_ops and (self._cell_lid_open or not self._equilibrated
                                       or (settings["purge_gas"] == "nitrogen" and not self._purged))
+        return self.simulate_thermogram(container.well, settings, run_s, self.noise, trap=trap)
+
+    @staticmethod
+    def simulate_thermogram(well, settings, run_s, noise, *, trap=False, material=None):
+        initial = solid_mass_mg(well)
+        lag = TGA_FLOW_LAG * 25.0 / settings["sample_purge_flow"]
         oxidising = settings["purge_gas"] == "air" or trap
         buoyancy_ug = TGA_BUOYANCY + (TGA_UNPURGED_DRIFT_UG_PER_100C if trap else 0.0)
         noise_ug = TGA_UNPURGED_NOISE_UG if trap else TGA_NOISE
         sample, evolved = well, {}
         points, next_sample = [], 0.0
         t0 = settings["equilibrate_temperature"]
-        for start, end, start_c, rate in self._profile(settings):
+        final = None
+
+        def point(t, temperature, rate):
+            weight = solid_mass_mg(sample) + buoyancy_ug * (temperature - t0) / 100.0 / 1000.0
+            return [t, temperature, weight + noise(noise_ug / 1000.0), rate]
+
+        for start, end, start_c, rate in ThermoGravimetric._profile(settings):
             t = start
             while t < min(end, run_s) - 1e-9:
                 h = min(end, run_s) - t
                 h = min(h, 5.0 if rate == 0 else min(5.0, 0.1 / rate))
                 mid_c = start_c + rate * (t + h / 2 - start)
-                sample, more = heat_step(sample, h, mid_c, oxidising=oxidising, flow_lag_s=lag)
+                sample, more = heat_step(sample, h, mid_c, oxidising=oxidising, flow_lag_s=lag, material=material)
                 for key, value in more.items():
                     evolved[key] = evolved.get(key, 0.0) + value
                 t += h
+                final = (t, start_c + rate * (t - start), rate)
                 if t >= next_sample - 1e-9:
-                    temperature = start_c + rate * (t - start)
-                    weight = solid_mass_mg(sample) + buoyancy_ug * (temperature - t0) / 100.0 / 1000.0
-                    points.append([t, temperature, weight + self.noise(noise_ug / 1000.0), rate])
+                    points.append(point(*final))
                     next_sample += settings["sampling_interval"]
+        if material is not None and final is not None and final[0] > points[-1][0] + 1e-9:
+            points.append(point(*final))
         curve = []
         for index, (t, temperature, weight, rate) in enumerate(points):
             derivative = 0.0

@@ -19,10 +19,10 @@ from labdojo.simulator import lineage as lin
 from labdojo.simulator import liquid_model as lm
 from labdojo.simulator import pipetting
 from labdojo.simulator import sample_state as ss
-from labdojo.simulator.labware import Well
+from labdojo.simulator.labware import Carrier, Well
 from labdojo.simulator.world_deadlines import MAX_TIME_US, SettlementEvent, seconds_to_us
-from labdojo.simulator.world_slots import SlotError
-from labdojo.simulator.world_transactions import (
+from labdojo.simulator.world_slots import SlotError, SlotKey
+from labdojo.simulator.world_transaction_support import (
     _check_carrier_accessible_for_liquid,
     _check_nonempty_str,
     _check_nonnegative_finite,
@@ -147,6 +147,7 @@ def execute_transfer_plate_batch(
     label: str | None = None,
     params: Mapping[str, Any] | None = None,
     _after_step_hook: Callable[[int, dict[str, Any]], object] | None = None,
+    _internal_host: object | None = None,
 ) -> BatchTransferReceipt:
     """Execute a batch of true-physics transfers via ``liquid_model.transfer`` with atomic rollback."""
     instrument_name = _check_nonempty_str(device_id, name="device_id")
@@ -167,6 +168,17 @@ def execute_transfer_plate_batch(
     if _after_step_hook is not None and not callable(_after_step_hook):
         raise TypeError("_after_step_hook must be callable or None")
 
+    # Check the registered object and its original deck locations again after advancing time.
+    initial_slots: dict[str, SlotKey] = {}
+
+    def checked_carrier(cid: str, role: str) -> Carrier:
+        if _internal_host is not None and world.devices.get(instrument_name) is not _internal_host:
+            raise SlotError("CommandRejected", "Internal instrument is not registered under this device ID")
+        carrier, slot = _check_carrier_accessible_for_liquid(world, cid, role=role, _internal_host=_internal_host)
+        if _internal_host is not None and initial_slots.setdefault(cid, slot) != slot:
+            raise SlotError("CommandRejected", f"Carrier {cid!r} moved during the internal batch")
+        return carrier
+
     # 1. Public pre-checks across the whole batch (zero peeking at hidden well volumes).
     parsed_items = [
         _parse_transfer_item(item, default_liquid=base_liquid, default_tip=tip_policy, idx=idx)
@@ -177,8 +189,8 @@ def execute_transfer_plate_batch(
             raise ValueError(f"transfers[{idx}] unknown liquid_class {step_liq!r}")
         if step_tip is not None and step_tip not in ("new", "reuse"):
             raise ValueError(f"transfers[{idx}] tip must be 'new' or 'reuse', got {step_tip!r}")
-        src_carrier, _ = _check_carrier_accessible_for_liquid(world, src_cid, role="source")
-        dst_carrier, _ = _check_carrier_accessible_for_liquid(world, dst_cid, role="target")
+        src_carrier = checked_carrier(src_cid, "source")
+        dst_carrier = checked_carrier(dst_cid, "target")
         _check_well_declared(src_carrier, src_w, role="source")
         _check_well_declared(dst_carrier, dst_w, role="target")
         if src_carrier.id == dst_carrier.id and src_w == dst_w:
@@ -204,8 +216,8 @@ def execute_transfer_plate_batch(
         adv_report = world.advance_by_us(dur_us)
         settled_before_end = adv_report.settled
         for src_cid, _sw, dst_cid, _dw, *_ in parsed_items:
-            _check_carrier_accessible_for_liquid(world, src_cid, role="source")
-            _check_carrier_accessible_for_liquid(world, dst_cid, role="target")
+            checked_carrier(src_cid, "source")
+            checked_carrier(dst_cid, "target")
 
     # 3. Single atomic snapshot & execution across the entire batch.
     tx_snap = capture_world_snapshot(world)

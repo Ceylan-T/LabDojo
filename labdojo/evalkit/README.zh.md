@@ -2,11 +2,54 @@
 
 [English](README.md) · Evaluation Protocol v0.1
 
-在本地写题、接入自己的 Agent，用原始记录重新评分。四道教学题随安装包提供。它们只演示评测流程，不能作为官方榜单或真机验证结果。
+在本地写题、接入自己的 Agent，用原始记录重新评分。五道教学题随安装包提供。它们只演示评测流程，不能作为官方榜单或真机验证结果。
 
 ## 1. 任务与预算
 
-使用 Python 3.11 或更高版本。在包含 `pyproject.toml` 的 Research Preview 源码目录运行 `python -m pip install .`，或安装提供的 wheel。独立运行只需要 Python。以下命令在空目录中执行，每次指定新的输出目录。
+使用 Python 3.11 或更高版本。在包含 `pyproject.toml` 的 Research Preview 源码目录运行 `python -m pip install .`。独立运行只需要 Python。以下命令在空目录中执行，每次指定新的输出目录。
+
+<a id="world-task"></a>
+### 自建 LabWorld 工单
+
+`eval init` 默认创建一份声明式工单。`task.toml` 指定目标、初态、转运模式和预算。`instruction.md` 与 `instruction.zh.md` 写给智能体。可选目标有 `peak`（找出读数最高的孔）、`screen`（按阈值筛选）和 `swatches`（虚拟色样操作）。这些目标使用 LabWorld 内置的状态和评分逻辑。新工单无需提供 Python 执行器。修改工单后请更新任务版本，保留原文件以便复验。
+
+```sh
+labdojo eval init screen-task --goal screen --lang zh
+labdojo eval check screen-task --seed 11 --lang zh
+```
+
+`check` 会跑参考策略、复验轨迹，并检查缺少操作证据的提交是否被拒绝。下面用同一目录采集两个开发用样本。每条轨迹使用独立状态。请保管采集回执，按其中的摘要复验批次。`screen-messages/samples.jsonl` 只收录通过复验和评分的对话。参考轨迹用于检查流程，不计作模型盲测成绩。
+
+```sh
+labdojo eval run screen-task --out screen-run --seed 11 --lang zh
+labdojo eval verify screen-run --task screen-task
+labdojo train collect --world-task screen-task --seeds 11 --group-size 2 --lang zh --out screen-batch > screen-collection.json
+PIN=$(python -c 'import json, sys; print(json.load(sys.stdin)["manifest_sha256"])' < screen-collection.json)
+labdojo train verify screen-batch --expected "$PIN"
+labdojo data from-batch screen-batch --expected "$PIN" --out screen-messages
+```
+
+完整工单默认每次采样进程最多运行 300 秒，其他任务默认 30 秒。`--timeout-s` 可单独设置这个上限。调整它不会增加工单的仿真时间或操作额度。
+
+若已安装 Docker 和 Harbor，可在隔离环境中重跑参考策略。最后一行需要传入单个试次目录。每次使用新的任务输出路径和作业名。
+
+```sh
+labdojo eval export-harbor screen-task --out screen-harbor --seed 11 --lang zh --agent oracle
+harbor run -p ./screen-harbor -a oracle -e docker --jobs-dir ./jobs --job-name screen-test
+labdojo eval verify-harbor ./jobs/screen-test/screen-harbor__*/ --task screen-task --agent oracle
+```
+
+`instruction.zh.md` 可选。只有英文题面时，EvalKit 和 Train 使用同一份原文，保留对应的工单摘要。修改任何题面后须重新采集。
+
+#### 接入自己的 Harbor 终端
+
+导出时指定 `--agent terminal --model MODEL`，生成的任务不含参考解。模型名用来标识记录，不会自动调用模型。智能体使用宿主分配的终端，通过 `labdojo help` 查看命令，不执行 `start`、`stop`，也不传 `--request-id`。导出目录、凭据与裁判记录由宿主保管。
+
+此版本提供容器内 CLI 和记录核验，模型驱动由宿主提供。核验外部驱动时，在 `verify-harbor` 或 `metrics` 上指定 `--agent terminal --model MODEL --terminal-adapter MODULE:CLASS NAME VERSION`。三项标识取自运行前审定的配置，分别对应 Harbor 的 `agent.name` 或 `agent.import_path`（二选一）、`agent_info.name` 和 `agent_info.version`。核验器不导入该模块。省略适配器参数时仅接受原有驱动标识。
+
+宿主写入 `agent/answer.txt` 和按顺序记录每次命令的 `agent/terminal.jsonl`。每行包含从 1 开始的 `seq`、唯一 `id`、`command`、`exit_code`、`stdout`、`stderr`。在 `agent_result.metadata` 提供 `model`、`completed`、`commands`、`thread_sha`、`instruction_sha`、`transcript_sha`、`answer_sha` 和 `completed_ids_sha`。摘要使用 SHA-256，题面先去除首尾空白，终端记录与答案保留换行，命令编号列表使用 EvalKit 的规范 JSON。核验示例见[合成记录测试](../tests/validate_evalkit_world.py)。这些检查只能确认记录吻合，模型来源仍由可信宿主保证。
+
+### 使用 Python 任务模板
 
 ```sh
 labdojo eval list
@@ -24,10 +67,31 @@ labdojo eval verify run-11
 | `colorimeter` | 用 LabDojo 仿真读板仪预测惰性色液浓度 | 三个孔均有有效读数，绝对误差不超过 0.008 mM |
 | `reader` | 在 Calibrate 示例工作站上重复读板 | 完成两次读板，报告扣除空白后的平均吸光度，绝对误差不超过 0.0001 OD |
 | `queue` | 在合成串行产线上调度两个空载具 | 先检查，按需校准，按时完工，报告与实际记录一致 |
+| `labworld-transfer` | 在 LabWorld 中搬运空板 | 将 `P1` 送入 `clariostar_2.tray`，提交与实际位置相符的结果 |
 
-每题只有四个输入文件。`task.toml` 定义 `[task]`、`[budget]` 和可选的公开 `[parameters]`。`instruction.md` 是英文题面，可选的 `instruction.zh.md` 提供中文题面。`task.py` 在宿主机上实现任务和评分规则。其他文件不进入任务快照。提交物类型可选 `state`、`claim`、`diagnosis`、`prediction` 或 `method`。题目作者负责定义答案格式、证据要求和判分办法，包括方法题的独立验收。
+上述 Python 模板最多读取四个输入文件。`task.toml` 定义 `[task]`、`[budget]` 和可选的公开 `[parameters]`。`instruction.md` 是英文题面，可选的 `instruction.zh.md` 提供中文题面。`task.py` 在宿主机上实现任务和评分规则。其他文件不进入任务快照。提交物类型可选 `state`、`claim`、`diagnosis`、`prediction` 或 `method`。题目作者负责定义答案格式、证据要求和判分办法，包括方法题的独立验收。
 
 所有阶段共用一个状态和一份预算。`actions` 是已受理的动作数，`time_s` 是仿真秒数，`wall_s` 是从启动起经过的实际秒数，包含暂停时间。这三项必填且为正整数。在 `[budget]` 中添加 `reads`、`tips` 等非负整数即可计量其他资源。启动时可多次指定 `--limit 名称=整数`。每次操作的所有费用一起结算。预算不够时不改状态、不扣部分费用、不返回这次观测，仍可执行更便宜的操作。达到实际时限后只能按超时封存。
+
+### 用同一座 LabWorld 仿真室评测和训练
+
+下面的命令分别创建一次评测和两次训练回合。每个回合都从独立的空板场景开始，使用相同的原生转运和计费接口。示例先用 `path` 查路，再用 `transfer` 搬板。只有空板实际进入托盘且提交位置正确才能得分。
+
+```sh
+labdojo eval init transfer-task --example labworld-transfer
+labdojo eval run transfer-task --out transfer-run --seed 11 --lang zh
+labdojo eval verify transfer-run
+labdojo train collect --task labworld-transfer --seeds 11 --group-size 2 --lang zh --out transfer-batch > transfer-collection.json
+PIN=$(python -c 'import json, sys; print(json.load(sys.stdin)["manifest_sha256"])' < transfer-collection.json)
+labdojo train verify transfer-batch --expected "$PIN"
+labdojo data from-batch transfer-batch --expected "$PIN" --out transfer-messages
+```
+
+预期评测的 `strict_pass` 为 `true`，训练复验的 `verified` 和 `passed` 均为 2。一次转运可能消耗多次动作和搬运额度。宿主根据原生回执计费。此题的四个文件须与安装时登记的摘要一致，`--trust-task` 也不能覆盖这项检查。需要自定义任务时可从 `balance` 等模板开始。
+
+将采集时的 `transfer-collection.json` 单独保存在可信位置。导出时用其中的 `manifest_sha256` 锁定批次。直接从收到的归档中读取摘要无法证明来源。请保留宿主记录，供每次导出时复验。
+
+`from-batch` 要求完整的 `dev` 批次。它逐轮重放并比对公开样本，只把严格通过的回合写入 `transfer-messages/samples.jsonl`，本例预期 `selected=2`。每行 `messages` 从公开题面开始，交替记录决策和下一次决策前已收到的回执，不含宿主评分或种子。也可以用 `--task dispatch --seeds 0 11 --policy fixed` 采集。只要批次含有留作验证的高延迟工况（任一路径延迟至少 26 秒），就无法导出该批次。
 
 ### 使用校准配置
 
@@ -51,7 +115,7 @@ labdojo eval verify calibrated
 
 ### 改成自己的题
 
-先运行 `labdojo eval init my-scale` 复制一份模板。比如想要求两次测量一致，可以在复制出的 `task.py` 中把天平的 `grade` 换成下面的函数，并把 `reference` 里的 `if not view["events"]:` 换成 `if len(view["events"]) < 2:`。同时修改中英文题面、任务编号和版本号，写明证据要求。
+先运行 `labdojo eval init my-scale --example balance` 复制一份模板。比如想要求两次测量一致，可以在复制出的 `task.py` 中把天平的 `grade` 换成下面的函数，并把 `reference` 里的 `if not view["events"]:` 换成 `if len(view["events"]) < 2:`。同时修改中英文题面、任务编号和版本号，写明证据要求。
 
 ```python
 def grade(state, events, answer):

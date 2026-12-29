@@ -419,6 +419,23 @@ class MagneticBeadProcessor(CellBeadStation):
                        params=params, loss_ul=sum(volume for _, volume in inputs) - sum(row[2] for row in outputs))
 
 
+def precipitating_amount(well, fraction):
+    d = _bindings()
+    return max(0.0, well.amount(d.COMPOUND) - d.SOLUBILITY * well.volume_ul) * fraction
+
+
+def precipitation_fraction(elapsed_s):
+    d = _bindings()
+    return -d.expm1(-d.PRECIP_RATE * elapsed_s)
+
+def scatter_response(well, settings, noise):
+    d = _bindings()
+    scale = settings["gain"] / 100 * settings["laser_intensity"] / 100
+    blank, slope, ceiling = d.NEPH_OPTICS
+    precipitate = well.amount(d.PRECIPITATE) / d.MW_MG_NMOL / well.volume_ul if well.volume_ul else 0.0
+    signal = scale * (blank + slope * precipitate) * d.exp(noise.gauss(0.0, d.NEPH_NOISE_SD_REL))
+    return min(signal, ceiling), signal >= ceiling, signal - blank * scale
+
 @_legacy_module
 class Nephelometer(CellBeadStation):
     KEY = "nephelostar_plus"
@@ -476,7 +493,7 @@ class Nephelometer(CellBeadStation):
         now = d.floor(self.cell.clock.time_s / d.NEPH_GRID) * d.NEPH_GRID
         dt = max(0.0, now - plan["kinetics_started_s"])
         if dt:
-            fraction = -d.expm1(-d.PRECIP_RATE * dt)
+            fraction = precipitation_fraction(dt)
             for well_id, well in plan["initial_wells"].items():
                 updated = d.PRECIPITATION.apply(well, fraction=fraction)
                 if updated is not well:
@@ -487,20 +504,18 @@ class Nephelometer(CellBeadStation):
         d = _bindings()
         plate = self.update_precipitation(plan)
         settings = job["parameters"]["settings"]
-        scale = settings["gain"] / 100 * settings["laser_intensity"] / 100
-        blank, slope, ceiling = d.NEPH_OPTICS
         elapsed = cycle * settings["cycle_time"]
         for row in plan["rows"]:
             well = d.populated(plate.wells.get(row["well"]))
-            precipitate = well.amount(d.PRECIPITATE) / d.MW_MG_NMOL / well.volume_ul if well.volume_ul else 0.0
             noise = d.Random(f"neph-readout:{self.cell.seed}:{job['job_id']}:{row['well']}:{cycle}")
             if self.official_ops:
+                precipitate = well.amount(d.PRECIPITATE) / d.MW_MG_NMOL / well.volume_ul if well.volume_ul else 0.0
                 scale, blank, ceiling, signal = _official.neph_official_signal(self, d, settings, precipitate, cycle, noise)
+                clipped, saturated, excess = min(signal, ceiling), signal >= ceiling, signal - blank * scale
             else:
-                signal = scale * (blank + slope * precipitate) * d.exp(noise.gauss(0.0, d.NEPH_NOISE_SD_REL))
-            saturated = signal >= ceiling
-            row["trace"].append({"elapsed_s": elapsed, "scatter_rnu": min(signal, ceiling), "saturated": saturated})
-            if row["precipitation_onset_s"] is None and not saturated and signal - blank * scale >= settings["onset_threshold"]:
+                clipped, saturated, excess = scatter_response(well, settings, noise)
+            row["trace"].append({"elapsed_s": elapsed, "scatter_rnu": clipped, "saturated": saturated})
+            if row["precipitation_onset_s"] is None and not saturated and excess >= settings["onset_threshold"]:
                 row["precipitation_onset_s"] = elapsed
 
     def finish(self, job_id, elapsed_s, error):

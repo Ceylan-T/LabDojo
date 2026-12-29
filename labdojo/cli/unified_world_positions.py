@@ -1,4 +1,4 @@
-"""Shared pure-public slot resolution and dry-run carrier position projection for unified CLI/MCP routing.
+"""Shared pure-public slot resolution and dry-run carrier position projection for unified CLI routing.
 
 Decoupled from ``labdojo.cli.core``, ``labdojo.cli.session``, ``labdojo.cli.session_build``,
 ``labdojo.cli.request_parse``, ``labdojo.cli.visibility``, ``labdojo.cli.unified_world``,
@@ -31,7 +31,6 @@ from labdojo.simulator.world_reader_adapter import READER_ASSET_ID, READER_SLOT_
 from labdojo.simulator.world_slots import SlotKey
 
 from . import unified_dsc2500_custody as _dc
-from . import unified_family_registry as _fr
 from . import unified_gridion_monitor as _gm
 from . import unified_hplc1260_custody as _hc
 from . import unified_mya4_custody as _mc
@@ -44,6 +43,28 @@ PublicHostObsState = Literal[
     "unconfirmed_host",
     "insufficient_public_info",
 ]
+
+
+def all_known_carrier_format_names() -> frozenset[str]:
+    """Collect slot formats without importing device registration or command routing."""
+    from labdojo.simulator.labware import CARRIER_FORMATS, SBS_RACK_FORMATS
+    from labdojo.simulator.world_analytical_family_adapter import ANALYTICAL_CARRIER_FORMATS
+    from labdojo.simulator.world_biophysics_family_adapter import BIOPHYSICS_EXTRA_FORMATS
+    from labdojo.simulator.world_dna_family_adapter import DNA_EXTRA_FORMATS
+    from labdojo.simulator.world_gridion_adapter import GRIDION_FLOW_CELL_FORMAT_NAME
+    from labdojo.simulator.world_synthesis_family_adapter import SYNTHESIS_CARRIER_FORMATS
+    from labdojo.simulator.world_workcell_station_adapters import PHASE3A_EXTRA_FORMATS
+
+    return (
+        frozenset(CARRIER_FORMATS)
+        | frozenset(SBS_RACK_FORMATS)
+        | frozenset(ANALYTICAL_CARRIER_FORMATS)
+        | frozenset(SYNTHESIS_CARRIER_FORMATS)
+        | frozenset(PHASE3A_EXTRA_FORMATS)
+        | frozenset(BIOPHYSICS_EXTRA_FORMATS)
+        | frozenset(DNA_EXTRA_FORMATS)
+        | frozenset((GRIDION_FLOW_CELL_FORMAT_NAME,))
+    )
 
 
 def allowed_empty_carrier_formats(
@@ -59,7 +80,7 @@ def allowed_empty_carrier_formats(
     fmts = _mc.allowed_empty_carrier_formats(fmts, allow_mya_10ml)
     fmts = _dc.allowed_empty_carrier_formats(fmts, allow_tzero_pan)
     if allow_full_families:
-        fmts = fmts | _fr.all_known_carrier_format_names()
+        fmts = fmts | all_known_carrier_format_names()
     return fmts
 
 

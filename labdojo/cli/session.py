@@ -85,7 +85,7 @@ from .session_build import (
     validate_legacy_scenario,
 )
 from .unified_routing import unified_public_snapshot
-from .unified_world import UNIFIED_WORLD_BACKEND, resolve_layout_path, resolve_world_backend
+from .unified_world import UNIFIED_WORLD_BACKEND, UnifiedWorldConfigError, resolve_layout_path, resolve_world_backend
 from .units import MAX_TIME_US, limit_microseconds, remaining_seconds, to_microseconds, to_seconds
 
 
@@ -95,7 +95,12 @@ class Session:
     Agent entry points use Core and public_snapshot().
     """
 
-    def __init__(self, scenario=DEFAULT_SCENARIO, *, session_id=None, source_commit=None):
+    def __init__(self, scenario=None, *, session_id=None, source_commit=None, transport_mode=None):
+        if scenario is None:
+            from labdojo.labworld.transport import default_scenario
+            scenario = default_scenario(DEFAULT_SCENARIO, transport_mode)
+        elif transport_mode is not None:
+            raise UnifiedWorldConfigError("InvalidConfig", "A supplied scenario owns its transport mode")
         scenario_input = scenario if isinstance(scenario, Mapping) else Path(scenario)
         backend_res = resolve_world_backend(scenario_input)
         if backend_res.backend == UNIFIED_WORLD_BACKEND:
@@ -788,4 +793,5 @@ class Session:
 
     def evaluator_jsonl(self):
         with self.lock:
-            return self.log.evaluator_jsonl()
+            from labdojo.labworld.named_commands import log_names
+            return self.log.evaluator_jsonl(names=log_names(self))

@@ -25,6 +25,7 @@ from types import MappingProxyType
 from typing import Any, Literal, Protocol, runtime_checkable
 
 from labdojo.simulator import lineage as lin
+from labdojo.simulator import material_accounting as ma
 from labdojo.simulator import sample_state as ss
 from labdojo.simulator import theta as theta_mod
 from labdojo.simulator.labware import FOOTPRINTS, SEALS, Carrier, CarrierFormat, Plate, Well
@@ -370,6 +371,12 @@ def check_station_load_guard(
 ) -> None:
     """Apply standard station_protocol load interlocks using strictly public device and carrier data."""
     if not capability.accepts_format(carrier.format):
+        if not capability.accepted_formats:
+            raise DeviceFault(
+                "WrongFormat",
+                f"{device_id}.{capability.slot_id} is reserved and accepts no carriers",
+                "choose a carrier slot on this device",
+            )
         raise DeviceFault(
             "WrongFormat",
             f"{device_id}.{capability.slot_id} accepts {', '.join(capability.accepted_formats)}, not {carrier.format}",
@@ -787,6 +794,7 @@ class LabWorld:
         lineage_namespace: str | None = None,
         lineage_task: str = "lab_world",
         lineage_version: int = 1,
+        material_version: int = 2,
         initial_time_us: int = 0,
         lab_theta_specs: Mapping[str, Mapping[str, Any]] | Any | None = None,
         lab_theta_drifts: Mapping[str, tuple[str, str]] | None = None,
@@ -948,6 +956,11 @@ class LabWorld:
             "particulates": {},
         }
         self._exited_clock_evaporated_ul: float = 0.0
+        if type(material_version) is not int or material_version not in (1, 2):
+            raise ValueError("material_version must be 1 or 2")
+        self._material_version = material_version
+        self._clock.material_receipt = ma.clock_receipt if material_version >= 2 else None
+        self._material_flows: list[dict[str, Any]] = []
         self._devices: dict[str, Any] = {}
         self._devices_view: Mapping[str, Any] = MappingProxyType(self._devices)
         self._device_records: dict[str, _DeviceRecord] = {}
@@ -1884,6 +1897,7 @@ class LabWorld:
         label: str | None = None,
         params: Mapping[str, Any] | None = None,
         _after_step_hook: Callable[[int, dict[str, Any]], object] | None = None,
+        _internal_host: object | None = None,
     ) -> BatchTransferReceipt:
         """Atomically execute a batch of true-physics transfers via ``liquid_model.transfer``."""
         batch_refs: list[tuple[str, str]] = []
@@ -1919,6 +1933,7 @@ class LabWorld:
                 label=label,
                 params=params,
                 _after_step_hook=_after_step_hook,
+                _internal_host=_internal_host,
             ),
             post_refs_fn=lambda rec: [
                 ref
@@ -2648,7 +2663,12 @@ class LabWorld:
                 raise public_err
 
         if self._clock.tracked() and carrier.plate.id in self._clock.tracked():
-            settled_exit_wells = self._clock.view(carrier.plate)
+            if self._material_version >= 2:
+                settled_exit_wells, counters = self._clock.material_view(carrier.plate)
+                for row in ma.clock_flows(carrier.plate.id, counters, self.time_us):
+                    self._material_flows.append({**row, "seq": len(self._material_flows) + 1})
+            else:
+                settled_exit_wells = self._clock.view(carrier.plate)
             pending_exit_evap = sum(
                 max(0.0, float(raw_w.volume_ul) - float(settled_exit_wells[wn].volume_ul))
                 for wn, raw_w in carrier.plate.wells.items()
@@ -2666,6 +2686,10 @@ class LabWorld:
         del self._plate_refs[removed.carrier_id]
         self._theta.unbind_carrier(carrier)
         self._clock.untrack(carrier.plate)
+        if self._material_version >= 2:
+            # The delivered object must hold the same values as the exit ledger.
+            # A read-only clock projection alone leaves stale wells on the carrier.
+            carrier.plate.wells.update(settled_exit_wells)
         if self._lineage is not None:
             for well_name in carrier.format_spec.well_names:
                 self._lineage.clear(removed.carrier_id, well_name)
@@ -2736,6 +2760,20 @@ class LabWorld:
             transfer_id=transfer_id,
             expected_source=expected_source,
         )
+        receipt, _, _ = self._execute_move(plan, transfer_id=transfer_id, expected_source=expected_source)
+        return receipt
+
+    def _execute_move(
+        self,
+        plan: TransferPlan,
+        *,
+        transfer_id: str | None,
+        expected_source: SlotKey | None,
+        transit_provider: Callable[[], Conditions] | None = None,
+        duration_us: int = 0,
+    ) -> tuple[TransferReceipt, float, tuple[SettlementEvent, ...]]:
+        """Share the host handoff and recovery protocol, including zero-duration timed moves."""
+        op = "move_carrier_timed" if transit_provider is not None else "move_carrier"
         carrier = self._carriers[plan.carrier_id]
         descriptor = CarrierDescriptor.from_carrier(carrier)
 
@@ -2755,16 +2793,18 @@ class LabWorld:
             src_err: DeviceFault | None = None
             try:
                 src_rec.device.remove(transfer.source_slot[1])
+                self._require_handoff(src_rec, transfer.source_slot[1], None)
             except Exception as exc:
                 src_obs, src_occ = self._observed_host_slot_occupant(src_rec, transfer.source_slot[1])
                 if src_obs and src_occ == carrier.id:
+                    failure = "timed_source_remove_failed" if transit_provider is not None else "source_remove_failed"
                     self._slot_index.cancel_transfer(
                         transfer.transfer_id,
-                        reason=f"source_remove_failed:{type(exc).__name__}",
+                        reason=f"{failure}:{type(exc).__name__}",
                     )
                     carrier._set_location(self._slot_index.carrier_location(carrier.id))
                     src_err = _sanitize_public_device_error(
-                        exc, op="move_carrier", carrier_id=carrier.id, slot=transfer.source_slot
+                        exc, op=op, carrier_id=carrier.id, slot=transfer.source_slot
                     )
                 elif src_obs and src_occ is None:
                     try:
@@ -2787,7 +2827,7 @@ class LabWorld:
                             self._slot_index.block_slot(transfer.source_slot, reason=reason)
                             carrier._set_location(rec.projected_location)
                             src_err = _sanitize_public_device_error(
-                                exc, op="move_carrier", carrier_id=carrier.id, slot=transfer.source_slot
+                                exc, op=op, carrier_id=carrier.id, slot=transfer.source_slot
                             )
                         else:
                             self._slot_index.mark_uncertain(
@@ -2798,7 +2838,7 @@ class LabWorld:
                             carrier._set_location(self._slot_index.carrier_location(carrier.id))
                             src_err = _sanitize_public_device_error(
                                 exc,
-                                op="move_carrier",
+                                op=op,
                                 carrier_id=carrier.id,
                                 slot=transfer.source_slot,
                                 uncertain_slots=(transfer.source_slot,),
@@ -2812,7 +2852,7 @@ class LabWorld:
                             )
                             carrier._set_location(self._slot_index.carrier_location(carrier.id))
                             src_err = _sanitize_public_device_error(
-                                exc, op="move_carrier", carrier_id=carrier.id, slot=transfer.source_slot
+                                exc, op=op, carrier_id=carrier.id, slot=transfer.source_slot
                             )
                         elif (
                             src_obs2
@@ -2830,7 +2870,7 @@ class LabWorld:
                             self._slot_index.block_slot(transfer.source_slot, reason=reason)
                             carrier._set_location(rec.projected_location)
                             src_err = _sanitize_public_device_error(
-                                exc, op="move_carrier", carrier_id=carrier.id, slot=transfer.source_slot
+                                exc, op=op, carrier_id=carrier.id, slot=transfer.source_slot
                             )
                         else:
                             self._slot_index.mark_uncertain(
@@ -2841,7 +2881,7 @@ class LabWorld:
                             carrier._set_location(self._slot_index.carrier_location(carrier.id))
                             src_err = _sanitize_public_device_error(
                                 exc,
-                                op="move_carrier",
+                                op=op,
                                 carrier_id=carrier.id,
                                 slot=transfer.source_slot,
                                 uncertain_slots=(transfer.source_slot,),
@@ -2857,7 +2897,7 @@ class LabWorld:
                     self._slot_index.block_slot(transfer.source_slot, reason=reason)
                     carrier._set_location(rec.projected_location)
                     src_err = _sanitize_public_device_error(
-                        exc, op="move_carrier", carrier_id=carrier.id, slot=transfer.source_slot
+                        exc, op=op, carrier_id=carrier.id, slot=transfer.source_slot
                     )
                 else:
                     self._slot_index.mark_uncertain(
@@ -2868,7 +2908,7 @@ class LabWorld:
                     carrier._set_location(self._slot_index.carrier_location(carrier.id))
                     src_err = _sanitize_public_device_error(
                         exc,
-                        op="move_carrier",
+                        op=op,
                         carrier_id=carrier.id,
                         slot=transfer.source_slot,
                         uncertain_slots=(transfer.source_slot,),
@@ -2877,13 +2917,29 @@ class LabWorld:
                 raise src_err
             removed_from_src = True
 
-        if dst_rec is not None and dst_rec.is_carrier_host:
+        started_s = self.time_s
+        settled_during: tuple[SettlementEvent, ...] = ()
+        if transit_provider is not None or (dst_rec is not None and dst_rec.is_carrier_host):
             dst_err: DeviceFault | None = None
+            transit_started = False
+            placement_attempted = False
             try:
-                dst_rec.device.place(transfer.target_slot[1], descriptor)
+                if transit_provider is not None:
+                    self._clock.migrate_plate(carrier.plate, transit_provider)
+                    transit_started = True
+                    if duration_us > 0:
+                        settled_during = self.advance_by_us(duration_us).settled
+                if dst_rec is not None and dst_rec.is_carrier_host:
+                    placement_attempted = True
+                    dst_rec.device.place(transfer.target_slot[1], descriptor)
+                    self._require_handoff(dst_rec, transfer.target_slot[1], carrier.id)
             except Exception as exc:
-                dst_obs, dst_occ = self._observed_host_slot_occupant(dst_rec, transfer.target_slot[1])
-                dst_clean = False
+                # An interrupted clock advance never wrote the destination. Do not remove anything there.
+                dst_obs, dst_occ = (False, None)
+                if placement_attempted:
+                    assert dst_rec is not None
+                    dst_obs, dst_occ = self._observed_host_slot_occupant(dst_rec, transfer.target_slot[1])
+                dst_clean = not placement_attempted
                 dst_foreign_reason: str | None = None
                 if dst_obs and dst_occ is None:
                     dst_clean = True
@@ -2909,7 +2965,7 @@ class LabWorld:
                             carrier._set_location(self._slot_index.carrier_location(carrier.id))
                             dst_err = _sanitize_public_device_error(
                                 exc,
-                                op="move_carrier",
+                                op=op,
                                 carrier_id=carrier.id,
                                 slot=transfer.target_slot,
                                 uncertain_slots=(transfer.source_slot, transfer.target_slot),
@@ -2936,7 +2992,7 @@ class LabWorld:
                     carrier._set_location(self._slot_index.carrier_location(carrier.id))
                     dst_err = _sanitize_public_device_error(
                         exc,
-                        op="move_carrier",
+                        op=op,
                         carrier_id=carrier.id,
                         slot=transfer.target_slot,
                         uncertain_slots=(transfer.source_slot, transfer.target_slot),
@@ -2985,12 +3041,12 @@ class LabWorld:
                                 self._slot_index.block_slot(transfer.target_slot, reason=dst_foreign_reason)
                             carrier._set_location(rec.projected_location)
                             dst_err = _sanitize_public_device_error(
-                                exc, op="move_carrier", carrier_id=carrier.id, slot=transfer.source_slot
+                                exc, op=op, carrier_id=carrier.id, slot=transfer.source_slot
                             )
                         else:
                             cands = (
                                 (transfer.source_slot,)
-                                if dst_foreign_reason is not None
+                                if dst_foreign_reason is not None or not placement_attempted
                                 else (transfer.source_slot, transfer.target_slot)
                             )
                             rb_reason = (
@@ -3008,18 +3064,15 @@ class LabWorld:
                             carrier._set_location(self._slot_index.carrier_location(carrier.id))
                             dst_err = _sanitize_public_device_error(
                                 exc,
-                                op="move_carrier",
+                                op=op,
                                 carrier_id=carrier.id,
                                 slot=transfer.source_slot,
                                 uncertain_slots=cands,
                             )
 
                 if dst_err is None:
-                    cancel_reason = (
-                        dst_foreign_reason
-                        if dst_foreign_reason is not None
-                        else f"destination_place_rolled_back:{type(exc).__name__}"
-                    )
+                    failure = "timed_transit_failed" if transit_started else "destination_place_rolled_back"
+                    cancel_reason = dst_foreign_reason or f"{failure}:{type(exc).__name__}"
                     self._slot_index.cancel_transfer(
                         transfer.transfer_id,
                         reason=cancel_reason,
@@ -3027,8 +3080,11 @@ class LabWorld:
                     if dst_foreign_reason is not None:
                         self._slot_index.block_slot(transfer.target_slot, reason=dst_foreign_reason)
                     carrier._set_location(self._slot_index.carrier_location(carrier.id))
+                    # Only a confirmed return ends transit. Uncertain carriers wait for confirm_carrier_slot.
+                    if transit_started:
+                        self._clock.migrate_plate(carrier.plate, self._conditions_provider_for_slot(transfer.source_slot))
                     dst_err = _sanitize_public_device_error(
-                        exc, op="move_carrier", carrier_id=carrier.id, slot=transfer.target_slot
+                        exc, op=op, carrier_id=carrier.id, slot=transfer.target_slot
                     )
             if dst_err is not None:
                 raise dst_err
@@ -3037,7 +3093,7 @@ class LabWorld:
         assert receipt.confirmed_slot is not None
         carrier._set_location(receipt.confirmed_slot)
         self._clock.migrate_plate(carrier.plate, self._conditions_provider_for_slot(receipt.confirmed_slot))
-        return receipt
+        return receipt, started_s, settled_during
 
     def move_carrier_timed(
         self,
@@ -3064,9 +3120,6 @@ class LabWorld:
             transfer_id=transfer_id,
             expected_source=expected_source,
         )
-        carrier = self._carriers[plan.carrier_id]
-        descriptor = CarrierDescriptor.from_carrier(carrier)
-
         if self._zone_topology is not None:
             resolved_dur_s, src_zone, dst_zone, resolved_cond = self._zone_topology.resolve_transit(
                 plan.source_slot,
@@ -3095,67 +3148,18 @@ class LabWorld:
         if self.time_us + dur_us > MAX_TIME_US:
             raise ValueError(f"duration_s ({resolved_dur_s}) exceeds MAX_TIME_US from {self.time_s} s")
 
-        transfer = self._slot_index.reserve_transfer(
-            plan.carrier_id,
-            plan.target_slot,
-            transfer_id=transfer_id,
-            expected_source=expected_source,
-            guard=lambda active_plan: self._run_move_guards(active_plan, descriptor),
-        )
-
-        src_rec = self._device_records.get(transfer.source_slot[0])
-        dst_rec = self._device_records.get(transfer.target_slot[0])
-        removed_from_src = False
-
-        if src_rec is not None and src_rec.is_carrier_host:
-            try:
-                src_rec.device.remove(transfer.source_slot[1])
-            except Exception as exc:
-                self._slot_index.cancel_transfer(
-                    transfer.transfer_id,
-                    reason=f"timed_source_remove_failed:{type(exc).__name__}",
-                )
-                carrier._set_location(self._slot_index.carrier_location(carrier.id))
-                raise _sanitize_public_device_error(
-                    exc, op="move_carrier_timed", carrier_id=carrier.id, slot=transfer.source_slot
-                ) from None
-            removed_from_src = True
-
-        started_s = self.time_s
         transit_provider = (
             _coerce_zero_arg_conditions(resolved_cond, name="transit_conditions")
             if resolved_cond is not None
             else self._ambient_conditions
         )
-        self._clock.migrate_plate(carrier.plate, transit_provider)
-
-        settled_during: tuple[SettlementEvent, ...] = ()
-        try:
-            if dur_us > 0:
-                adv = self.advance_by_us(dur_us)
-                settled_during = adv.settled
-            if dst_rec is not None and dst_rec.is_carrier_host:
-                dst_rec.device.place(transfer.target_slot[1], descriptor)
-        except Exception as exc:
-            if removed_from_src and src_rec is not None and src_rec.is_carrier_host:
-                try:
-                    src_rec.device.place(transfer.source_slot[1], descriptor)
-                except Exception:
-                    pass
-            self._slot_index.cancel_transfer(
-                transfer.transfer_id,
-                reason=f"timed_transit_failed:{type(exc).__name__}",
-            )
-            carrier._set_location(self._slot_index.carrier_location(carrier.id))
-            self._clock.migrate_plate(carrier.plate, self._conditions_provider_for_slot(transfer.source_slot))
-            raise _sanitize_public_device_error(
-                exc, op="move_carrier_timed", carrier_id=carrier.id, slot=transfer.target_slot
-            ) from None
-
-        receipt = self._slot_index.complete_transfer(transfer.transfer_id)
-        assert receipt.confirmed_slot is not None
-        carrier._set_location(receipt.confirmed_slot)
-        self._clock.migrate_plate(carrier.plate, self._conditions_provider_for_slot(receipt.confirmed_slot))
+        receipt, started_s, settled_during = self._execute_move(
+            plan,
+            transfer_id=transfer_id,
+            expected_source=expected_source,
+            transit_provider=transit_provider,
+            duration_us=dur_us,
+        )
         arrived_s = self.time_s
         return TimedTransferReceipt(
             receipt=receipt,
@@ -3499,6 +3503,70 @@ class LabWorld:
             view["lineage"] = self._lineage.notebook()
         return view
 
+    @property
+    def material_version(self) -> int:
+        return self._material_version
+
+    @property
+    def material_flows(self) -> tuple[dict[str, Any], ...]:
+        """Evaluator only. Each row describes one committed boundary crossing."""
+        return tuple(deepcopy(self._material_flows))
+
+    def record_material_flow(
+        self, *, device_id: str, job_id: str, kind: str, source: str, target: str,
+        direction: Literal["in", "out", "internal"], volume_ul: float = 0.0,
+        components: Mapping[str, float] | None = None, event_seqs: Iterable[int] = (),
+    ) -> None:
+        """Record measured inputs, outputs or internal handoffs at the operation site.
+
+        Directions are relative to tracked carrier inventory. The two sides of a
+        conversion share a job ID. Each component uses its own native unit, including
+        ss.DYE in nmol. Bind event_seqs only when replacing the *entire* material
+        accounting of an existing lineage event, never a host transaction.
+        """
+        if self._material_version < 2:
+            return
+        labels = dict(device_id=device_id, job_id=job_id, kind=kind, source=source, target=target)
+        for name, value in labels.items():
+            _check_nonempty_str(value, name=name)
+        if direction not in ("in", "out", "internal"):
+            raise ValueError("Invalid material direction")
+
+        def amount(value: float) -> float:
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not isfinite(value) or value < 0:
+                raise ValueError("Amounts must be finite nonnegative numbers")
+            return float(value)
+
+        volume = amount(volume_ul)
+        if components is not None and not isinstance(components, Mapping):
+            raise ValueError("components must be a mapping")
+        values = {}
+        for name, value in (components or {}).items():
+            _check_nonempty_str(name, name="component")
+            if quantity := amount(value):
+                values[name] = quantity
+        values = dict(sorted(values.items()))
+        links = tuple(event_seqs)
+        if links:
+            known = {ev.seq for ev in self._lineage.events} if self._lineage is not None else set()
+            if any(type(n) is not int or n not in known for n in links) or len(set(links)) != len(links):
+                raise ValueError("Unknown or duplicate lineage event")
+            for tx in self._host_transactions:
+                entry = self._tx_conservation_deltas.get(id(tx))
+                data = entry[1] if entry is not None and entry[0] is tx else tx
+                if data.get("event_seq") in links or set(links).intersection(data.get("event_seqs") or ()):
+                    raise ValueError("A host transaction already accounts for this event")
+            for row in self._material_flows:
+                if ((row["device_id"], row["job_id"]) != (device_id, job_id)
+                        and set(links).intersection(row["event_seqs"])):
+                    raise ValueError("A different job already accounts for this event")
+        if not volume and not values:
+            return
+        self._material_flows.append({
+            "seq": len(self._material_flows) + 1, "time_us": self.time_us, **labels,
+            "direction": direction, "volume_ul": volume, "components": values, "event_seqs": links,
+        })
+
     def _build_conservation_report(
         self,
         *,
@@ -3540,10 +3608,16 @@ class LabWorld:
         }
         tracked_ids = self._clock.tracked()
         pending_clock_evap_ul = 0.0
+        flows = list(self._material_flows)
         for cid in sorted(self._carriers):
             carrier = self._carriers[cid]
             if carrier.plate.id in tracked_ids:
-                wells_now = self._clock.view(carrier.plate)
+                if self._material_version >= 2:
+                    wells_now, counters = self._clock.material_view(carrier.plate)
+                    for row in ma.clock_flows(carrier.plate.id, counters, self.time_us):
+                        flows.append({**row, "seq": len(flows) + 1})
+                else:
+                    wells_now = self._clock.view(carrier.plate)
                 pending_clock_evap_ul += sum(
                     max(0.0, float(raw_w.volume_ul) - float(wells_now[wname].volume_ul))
                     for wname, raw_w in carrier.plate.wells.items()
@@ -3622,6 +3696,7 @@ class LabWorld:
                             bucket = transfer_loss_particulates if kind == "particulate" else transfer_loss_solutes
                             bucket[comp] = bucket.get(comp, 0.0) + amt
 
+        flow_seqs = {seq for row in self._material_flows for seq in row["event_seqs"]}
         non_tx_lineage_loss_ul = 0.0
         consumed_solutes: dict[str, float] = {}
         consumed_particulates: dict[str, float] = {}
@@ -3634,11 +3709,13 @@ class LabWorld:
                 if ev_params.get("op") == "vacuum_evaporation":
                     continue
                 # Host transaction volume losses are already accounted once under tx_loss_ul.
-                if ev.seq in accounted_tx_event_seqs:
+                if ev.seq in accounted_tx_event_seqs or ev.seq in flow_seqs:
                     continue
                 if ev.loss_ul > 0.0:
                     non_tx_lineage_loss_ul += float(ev.loss_ul)
             for receipt in self._lineage.component_receipts():
+                if receipt.event_seq in flow_seqs:
+                    continue
                 if receipt.role not in ("consumed", "waste", "lost"):
                     continue
                 comp = receipt.component
@@ -3673,6 +3750,35 @@ class LabWorld:
         device_sum_cons_units = sum(sum(m.values()) for m in consumables_by_device.values())
         consumable_residual = abs(total_cons_units - device_sum_cons_units)
         consumables_conserved = consumables_nonnegative and (consumable_residual <= tol)
+
+        # Preserve the historical "initial" totals (all credits) while exposing
+        # the actual opening inventory separately from each boundary crossing.
+        material = {}
+        if flows:
+            material = {
+                "material_flows": deepcopy(flows),
+                "material_totals": {"opening": deepcopy(initial_acc), **ma.flow_totals(flows)},
+            }
+        for direction in ("in", "out") if flows else ():
+            row = material["material_totals"][direction]
+            incoming = direction == "in"
+            if incoming:
+                external_inflow_ul += row["volume_ul"]
+            else:
+                lineage_loss_ul += row["volume_ul"]
+            for name, amount in row["components"].items():
+                if name == ss.DYE:
+                    if incoming:
+                        external_inflow_dye += amount
+                    else:
+                        consumed_dye += amount
+                    continue
+                particle = name in ss.REGISTRY and ss.component_type(name).kind == "particulate"
+                if incoming:
+                    bucket = initial_acc["particulates" if particle else "solutes"]
+                else:
+                    bucket = consumed_particulates if particle else consumed_solutes
+                bucket[name] = bucket.get(name, 0.0) + amount
 
         # Dimension 1: Liquid volume conservation.
         vol_in = initial_acc["volume_ul"] + external_inflow_ul
@@ -3762,6 +3868,7 @@ class LabWorld:
         all_conserved = vol_conserved and solutes_conserved and particulates_conserved and consumables_conserved
         max_residual = max(vol_residual, solutes_max_residual, particulates_max_residual, consumable_residual)
         return {
+            **material,
             "tolerance": tol,
             "all_conserved": all_conserved,
             "max_residual": max_residual,
@@ -3940,8 +4047,27 @@ class LabWorld:
 
     # ------------------------------------------------------------------ internal helpers
 
+    def _require_handoff(self, host: _DeviceRecord, slot: str, expected: str | None) -> None:
+        """Never commit a transfer on a silent no-op or contradictory position reports."""
+        observed, occupant = self._observed_host_slot_occupant(host, slot)
+        if not observed or occupant != expected:
+            # The same recovery path as a raised hardware error rechecks both ends.
+            raise RuntimeError("carrier handoff not confirmed")
+
     def _observed_host_slot_occupant(self, dev_rec: _DeviceRecord, slot_id: str) -> tuple[bool, str | None]:
-        """Observe a CarrierHost's current slot occupant via .positions and/or public inspect()['positions']."""
+        """Read actual custody without inferring a pending handoff from the world index."""
+        # A few adapters project inspect()["positions"] from the committed world.
+        # Their actual place/remove latch is the only independent pre-commit observation.
+        try:
+            probe = getattr(dev_rec.device, "host_slot_occupant", None)
+            if probe is not None:
+                value = probe(slot_id)
+                if value is None or (type(value) is str and value):
+                    return True, value
+                return False, None
+        except Exception:
+            return False, None
+
         attr_present = False
         attr_occ: str | None = None
         try:

@@ -24,7 +24,7 @@ _READER_FIELDS = ("mode", "plate_id", "wells", "wavelength_nm", "excitation_nm",
 _READ_OPTIONS = ("flashes", "read_order", "pathcheck", "focal_height_mm")
 _MEASUREMENT_FIELDS = ("well", "status", "absorbance_od", "fluorescence_rfu", "read_time_s", "path_length_cm")
 _CAPTURE_FIELDS = ("well", "width", "height", "encoding", "rows")
-_RECEIPT_FIELDS = ("ok", "request_id", "time_s", "device", "action", "job", "measurement_id",
+_RECEIPT_FIELDS = ("ok", "request_id", "time_s", "layout_id", "device", "action", "job", "measurement_id",
                    "result", "parameters", "done", "budget_delta", "budget_remaining", "release_seq")
 
 

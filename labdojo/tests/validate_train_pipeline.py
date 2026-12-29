@@ -145,7 +145,7 @@ class PipelineTests(unittest.TestCase):
             collect(replace(calibrated, limits={"time_s": 10}), self.root)
         self.assertFalse(self.root.exists())
         with patch("labdojo.train.batch.run_isolated", _local):
-            for task in ("balance", "queue", "reader", "colorimeter", "dispatch"):
+            for task in ("balance", "queue", "reader", "colorimeter", "dispatch", "labworld-transfer"):
                 spec = calibrated if task == "reader" else BatchSpec(task, [11], group_size=2)
                 result = collect(spec, self.root / task)
                 self.assertEqual((result["verified"], result["passed"]), (2, 2))

@@ -329,6 +329,9 @@ class AnalyticalDevice:
     states = ("idle", "running", "faulted")
     faults = ("readout_failed",)
     vial_capacity_ul = 2000.0
+    _material_sink = None
+    _sample_path = "flow_path"
+    _sample_draw_kind = "sample_draw"
 
     def __init__(self, *, instance_id=None, seed=0, faults=None, ambient_c=None, official_ops=False):
         self.id = instance_id or self.key
@@ -510,7 +513,28 @@ class AnalyticalDevice:
             return
         before = vial.well
         taken = self._draw(vial, entry)
-        self._lineage_inject(vial, before, entry, taken=taken)
+        if self._material_sink is None:
+            self._lineage_inject(vial, before, entry, taken=taken)
+        else:
+            before = entry.pop("_material_draw_before", before)
+            drawn = max(0.0, before.volume_ul - vial.well.volume_ul)
+            full_draw = entry.pop("_material_draw_components", taken)
+            event_seq = self._lineage_inject(vial, before, entry, taken=full_draw)
+            components = amounts_of(full_draw)
+            dye = max(0.0, before.dye_nmol - vial.well.dye_nmol)
+            if dye:
+                components[sample_state.DYE] = dye
+            sample_path = f"{self.id}:{self._sample_path}"
+            self._record_material(self._sample_draw_kind, vial.id, sample_path, direction="out",
+                                  volume_ul=drawn, components=components,
+                                  event_seqs=(event_seq,) if event_seq is not None else ())
+            remaining_ul = drawn
+            for kind, target, fraction, amounts in entry.pop("_material_draw_routes", ()):
+                moved_ul = drawn * fraction
+                self._record_material(kind, sample_path, f"{self.id}:{target}",
+                                      volume_ul=moved_ul, components=amounts)
+                remaining_ul -= moved_ul
+            entry["_material_routed_ul"] = remaining_ul
         entry["taken"] = taken
         entry["vial_id"] = vial.id
         entry["status"] = "injected"
@@ -522,6 +546,18 @@ class AnalyticalDevice:
         vial.well, taken = take_aliquot(vial.well, entry["volume_ul"])
         self._ledger["moved_ul"] += entry["volume_ul"]
         return taken
+
+    def _record_material(self, kind, source, target, *, direction="internal", volume_ul=0.0,
+                         components=None, event_seqs=()):
+        if self._material_sink is not None:
+            self._material_sink(kind=kind, source=source, target=target, direction=direction,
+                                volume_ul=volume_ul, components=components, event_seqs=event_seqs)
+
+    def _record_discharge(self, entry, waste, retained):
+        sample_path = f"{self.id}:{self._sample_path}"
+        self._record_material("discharge", sample_path, f"{self.id}:waste",
+                              volume_ul=entry["_material_routed_ul"], components=waste)
+        self._record_material("carryover_retention", sample_path, f"{self.id}:carryover", components=retained)
 
     # ---------------------------------------------------------- lineage hooks (simulator/lineage.py)
     def _lineage_vial(self, log, vial, well, time_s):
@@ -571,6 +607,7 @@ class AnalyticalDevice:
                     ev.seq, sample, "device", sample_state.DYE,
                     sample_state.component_type(sample_state.DYE).unit, dye_drawn,
                 )
+        return ev.seq
 
     def _acquire_entry(self, job, entry):
         fault = self._truth[job["job_id"]]["fault"]
@@ -597,10 +634,16 @@ class AnalyticalDevice:
         for name, amount in previous.items():
             sample[name] = sample.get(name, 0.0) + amount
         entry["eluted"] = sample
+        waste = {}
         for name, amount in sample.items():
             kept = amount * carry
             self._ledger["carryover"][name] = self._ledger["carryover"].get(name, 0.0) + kept
             self._ledger["waste"][name] = self._ledger["waste"].get(name, 0.0) + amount - kept
+            waste[name] = amount - kept
+        if self._material_sink is not None and "_material_routed_ul" in entry:
+            self._record_material("carryover_release", f"{self.id}:carryover", f"{self.id}:{self._sample_path}",
+                                  components=previous)
+            self._record_discharge(entry, waste, self._ledger["carryover"])
         return sample
 
     def _carryover_fraction(self):
